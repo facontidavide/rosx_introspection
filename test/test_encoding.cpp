@@ -346,3 +346,129 @@ TEST(ROSDeserializer, UnsupportedTypeShouldThrow) {
 
   EXPECT_THROW(deserializer.deserialize(OTHER), std::runtime_error);
 }
+
+// The padding before an aligned value must be inside the buffer too: stepping over it unchecked
+// wrapped the size of what is left, and the value was then read past the end of the message.
+TEST(NanoDeserializer, PaddingPastTheEndShouldThrow) {
+  const std::pair<BuiltinType, size_t> types[] = {{UINT16, 2}, {UINT32, 4}, {FLOAT32, 4}, {INT64, 8}, {FLOAT64, 8}};
+  for (const auto& [type, width] : types) {
+    for (size_t size = 1; size < 2 * width; size++) {
+      std::vector<uint8_t> buffer(4 + size, 0);  // header, one byte, then padding and value cut at `size`
+      buffer[1] = 1;
+      buffer.shrink_to_fit();
+      NanoCDR_Deserializer deserializer;
+      deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+      (void)deserializer.deserialize(UINT8);
+      EXPECT_THROW((void)deserializer.deserialize(type), std::runtime_error) << toStr(type) << ", " << size << " bytes";
+      EXPECT_LE(deserializer.bytesLeft(), size);
+    }
+  }
+}
+
+TEST(NanoDeserializer, JumpPastTheEndShouldThrow) {
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 7, 8};
+  NanoCDR_Deserializer deserializer;
+  deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+  EXPECT_THROW(deserializer.jump(3), std::runtime_error);
+  EXPECT_EQ(deserializer.bytesLeft(), 2u);
+  EXPECT_NO_THROW(deserializer.jump(2));
+  EXPECT_EQ(deserializer.bytesLeft(), 0u);
+}
+
+// It returned a span that went past the end of the message.
+TEST(NanoDeserializer, CutByteSequenceShouldThrow) {
+  const std::vector<uint8_t> whole = {0, 1, 0, 0, 5, 0, 0, 0, 'a', 'b', 'c', 'd', 'e'};
+  for (size_t size = 4; size <= whole.size(); size++) {
+    const std::vector<uint8_t> buffer(whole.begin(), whole.begin() + size);
+    NanoCDR_Deserializer deserializer;
+    deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+    if (size < whole.size()) {
+      EXPECT_THROW((void)deserializer.deserializeByteSequence(), std::runtime_error) << size << " bytes";
+    } else {
+      const auto bytes = deserializer.deserializeByteSequence();
+      EXPECT_EQ(std::string(bytes.begin(), bytes.end()), "abcde");
+      EXPECT_EQ(deserializer.bytesLeft(), 0u);
+    }
+  }
+}
+
+TEST(ParserFlatMessage, MessageCutAtAnyLengthShouldThrow) {
+  const char* def =
+      "uint8 flag\n"
+      "float64 value\n"
+      "string name\n"
+      "uint16[] shorts\n"
+      "geometry_msgs/Point[] points\n"
+      "uint8 last\n"
+      "uint32 tail\n"
+      "================================================================================\n"
+      "MSG: geometry_msgs/Point\n"
+      "float64 x\n"
+      "float64 y\n"
+      "float64 z\n";
+  Parser parser("topic", ROSType("my_pkg/Test"), def);
+
+  NanoCDR_Serializer serializer;
+  serializer.reset();
+  serializer.serialize(UINT8, Variant(uint8_t(1)));
+  serializer.serialize(FLOAT64, Variant(3.14));
+  serializer.serializeString("hello");
+  serializer.serializeUInt32(3);
+  for (int i = 0; i < 3; i++) {
+    serializer.serialize(UINT16, Variant(uint16_t(i)));
+  }
+  serializer.serializeUInt32(2);
+  for (int i = 0; i < 6; i++) {
+    serializer.serialize(FLOAT64, Variant(double(i)));
+  }
+  serializer.serialize(UINT8, Variant(uint8_t(2)));
+  serializer.serialize(UINT32, Variant(uint32_t(42)));
+
+  const auto* data = reinterpret_cast<const uint8_t*>(serializer.getBufferData());
+  FlatMessage flat;
+  NanoCDR_Deserializer deserializer;
+  for (size_t size = 0; size < serializer.getBufferSize(); size++) {
+    // A copy of its own, so that AddressSanitizer sees a read past the cut.
+    const std::vector<uint8_t> cut(data, data + size);
+    EXPECT_THROW(
+        parser.deserialize(Span<const uint8_t>(cut.data(), cut.size()), &flat, &deserializer), std::runtime_error)
+        << size << " bytes";
+  }
+  EXPECT_TRUE(parser.deserialize(Span<const uint8_t>(data, serializer.getBufferSize()), &flat, &deserializer));
+  EXPECT_EQ(flat.value.back().second.convert<uint32_t>(), 42u);
+}
+
+// Any non-zero byte is true. Copying the byte into a C++ bool is undefined unless it is 0 or 1.
+TEST(NanoDeserializer, BoolFromAnyByte) {
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 0, 1, 2, 255};
+  NanoCDR_Deserializer deserializer;
+  deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+  for (const bool expected : {false, true, true, true}) {
+    const Variant value = deserializer.deserialize(BOOL);
+    EXPECT_EQ(value.getTypeID(), BOOL);
+    EXPECT_EQ(value.extract<bool>(), expected);
+    EXPECT_EQ(value.convert<uint8_t>(), expected ? 1 : 0);
+  }
+}
+
+TEST(ROSDeserializer, BoolFromAnyByte) {
+  const std::vector<uint8_t> buffer = {0, 1, 2, 255};
+  ROS_Deserializer deserializer;
+  deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+  for (const bool expected : {false, true, true, true}) {
+    const Variant value = deserializer.deserialize(BOOL);
+    EXPECT_EQ(value.getTypeID(), BOOL);
+    EXPECT_EQ(value.extract<bool>(), expected);
+    EXPECT_EQ(value.convert<uint8_t>(), expected ? 1 : 0);
+  }
+  EXPECT_THROW((void)deserializer.deserialize(BOOL), std::runtime_error);
+}
+
+// The presence flag of an optional member in XCDR2 is read as a bool as well.
+TEST(NanoDecoder, OptionalPresenceFromAnyByte) {
+  const std::vector<uint8_t> buffer = {0, 7, 0, 0, 0, 1, 2, 255};
+  nanocdr::Decoder decoder(nanocdr::ConstBuffer(buffer.data(), buffer.size()), nanocdr::CdrVersion::XCDRv2);
+  for (const bool expected : {false, true, true, true}) {
+    EXPECT_EQ(decoder.hasMember(), expected);
+  }
+}
