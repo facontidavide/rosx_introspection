@@ -118,24 +118,18 @@ ROSMessage::Ptr Parser::getMessageByType(const ROSType& type) const {
 // Unified schema walk: walkSchema()
 //=============================================================================
 
-namespace {
-// Buffer for the string values of a walk. A string is read into it and handed to
-// the writer by const reference before the walk reads anything else, so one buffer
-// per thread serves every message: its capacity carries over, and a steady stream
-// of messages allocates nothing for their strings. (A writer must not start another
-// walk on the same thread from inside writeString(), which no writer does.)
-std::string& walkStringBuffer() {
-  thread_local std::string buffer;
-  return buffer;
-}
-}  // namespace
-
 bool Parser::walkSchema(Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer) const {
   deserializer->init(buffer);
 
   WalkState state;
   state.deserializer = deserializer;
   state.writer = writer;
+
+  // The capacity of the string buffer carries over from one walk to the next on the same thread, so a
+  // steady stream of messages allocates nothing for its strings. Each walk owns the buffer while it runs:
+  // a walk started from inside writeString() finds an empty one and leaves the caller's string alone.
+  thread_local std::string spare_buffer;
+  state.string_buffer = std::move(spare_buffer);
 
   FieldLeaf rootnode;
   rootnode.node = _schema->field_tree.croot();
@@ -144,6 +138,7 @@ bool Parser::walkSchema(Span<const uint8_t> buffer, Deserializer* deserializer, 
   walkImpl(root_msg.get(), rootnode, true, state);
   writer->finish();
 
+  spare_buffer = std::move(state.string_buffer);
   return state.entire_message_parsed;
 }
 
@@ -164,7 +159,7 @@ void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkSt
 
     char buf[96];
     if (field.type().typeID() == STRING) {
-      std::string& str = walkStringBuffer();
+      std::string& str = state.string_buffer;
       deserializer->deserializeString(str);
       pushKeySuffix(leaf, str.data(), static_cast<int>(str.size()));
     } else if (field.getEnum() != nullptr) {
@@ -351,7 +346,7 @@ void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkSt
 
           if (active_case) {
             if (active_case->type.typeID() == STRING) {
-              std::string& str = walkStringBuffer();
+              std::string& str = state.string_buffer;
               deserializer->deserializeString(str);
               if (DO_STORE_ARRAY) {
                 writer->writeString(leaf, str);
@@ -371,7 +366,7 @@ void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkSt
             }
           }
         } else if (field_type.typeID() == STRING) {
-          std::string& str = walkStringBuffer();
+          std::string& str = state.string_buffer;
           deserializer->deserializeString(str);
           if (DO_STORE_ARRAY) {
             writer->writeString(leaf, str);

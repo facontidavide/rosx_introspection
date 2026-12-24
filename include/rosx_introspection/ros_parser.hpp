@@ -156,6 +156,7 @@ class Parser {
   struct WalkState {
     Deserializer* deserializer;
     MessageWriter* writer;
+    std::string string_buffer;  // each string is read here, and handed to the writer by reference
     bool entire_message_parsed = true;
   };
 
