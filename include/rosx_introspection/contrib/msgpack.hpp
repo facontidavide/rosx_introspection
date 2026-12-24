@@ -215,7 +215,8 @@ inline uint32_t pack_double(uint8_t* data, double value)
   return 9;
 }
 
-inline uint32_t pack_string(uint8_t* data, const char* str, size_t len)
+// Only the header of a string: the characters go after it
+inline uint32_t pack_string_header(uint8_t* data, size_t len)
 {
   uint32_t offset = 0;
 
@@ -244,7 +245,12 @@ inline uint32_t pack_string(uint8_t* data, const char* str, size_t len)
     write_be<uint32_t>(data + offset, static_cast<uint32_t>(len));
     offset += 4;
   }
+  return offset;
+}
 
+inline uint32_t pack_string(uint8_t* data, const char* str, size_t len)
+{
+  const uint32_t offset = pack_string_header(data, len);
   std::memcpy(data + offset, str, len);
   return offset + len;
 }

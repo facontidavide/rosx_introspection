@@ -79,12 +79,16 @@ class Variant {
   }
 
   Variant& operator=(const Variant& other) {
+    if (this == &other) {
+      return *this;
+    }
     if (other._type == STRING) {
       const char* raw = other._storage.raw_string;
       const uint32_t size = *(reinterpret_cast<const uint32_t*>(&raw[0]));
       const char* data = (&raw[4]);
       assign(data, size);
     } else {
+      clearStringIfNecessary();
       _type = other._type;
       _storage.raw_data = other._storage.raw_data;
     }
@@ -109,6 +113,17 @@ class Variant {
   void assign(const T& value);
 
   void assign(const char* buffer, size_t length);
+
+  /// Become the number of the given type (not STRING) that has the same bytes as `bits`, whose size must be
+  /// that of the type.
+  template <typename Bits>
+  void assignBits(BuiltinType type, Bits bits) {
+    static_assert(std::is_unsigned<Bits>::value, "bits must be unsigned");
+    clearStringIfNecessary();
+    _type = type;
+    _storage.raw_data = {};
+    memcpy(_storage.raw_data.data(), &bits, sizeof(Bits));
+  }
 
   // Direct access to raw data. Undefined behavior if this variant holds a STRING
   const uint8_t* getRawStorage() const;
@@ -207,6 +222,11 @@ inline void Variant::clearStringIfNecessary() {
 }
 
 inline void Variant::assign(const char* buffer, size_t size) {
+  // A FlatMessage is reused for the messages of a stream, where most strings keep their size
+  if (_type == STRING && _storage.raw_string && *reinterpret_cast<const uint32_t*>(&_storage.raw_string[0]) == size) {
+    memmove(&_storage.raw_string[4], buffer, size);
+    return;
+  }
   clearStringIfNecessary();
   _type = STRING;
 

@@ -46,6 +46,7 @@ add_library(rosx_introspection
     src/msgpack_utils.cpp
     src/msgpack_message_writer.cpp
     src/idl_parser.cpp
+    src/walk_plan.cpp
     ${EXTRA_SRC}
     )
 
@@ -113,7 +114,8 @@ if(BUILD_TESTING)
         ament_add_gtest(parser_test
             test/test_parser.cpp
             test/test_encoding.cpp
-            test/test_msgpack.cpp)
+            test/test_msgpack.cpp
+            test/test_skip.cpp)
 
         target_link_libraries(parser_test rosx_introspection)
         target_include_directories(parser_test PUBLIC
@@ -131,7 +133,8 @@ if(BUILD_TESTING)
         add_executable(parser_test
                 test/test_parser.cpp
                 test/test_encoding.cpp
-                test/test_msgpack.cpp)
+                test/test_msgpack.cpp
+                test/test_skip.cpp)
 
         target_link_libraries(parser_test rosx_introspection GTest::GTest GTest::Main)
         target_include_directories(parser_test PUBLIC
@@ -151,6 +154,9 @@ if(BUILD_TESTING)
     target_link_libraries(idl_benchmark rosx_introspection)
     target_include_directories(idl_benchmark PUBLIC
                 $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
+
+    add_executable(walk_benchmark test/benchmark_walk.cpp)
+    target_link_libraries(walk_benchmark rosx_introspection)
 
 endif(BUILD_TESTING)
 

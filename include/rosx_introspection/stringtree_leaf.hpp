@@ -100,6 +100,12 @@ struct FieldLeaf {
   /// Convert to human-readable path string (e.g., "topic/field[0]/value[ArmID:3][J1]")
   void toStr(std::string& out) const;
 
+  /// Upper bound of the size of the path that toStr() returns.
+  size_t maxPathSize() const;
+
+  /// Same as toStr(), into a buffer of at least maxPathSize() bytes. Return the size; no '\0' is added.
+  size_t writePath(char* out) const;
+
   std::string toStdString() const {
     std::string out;
     toStr(out);

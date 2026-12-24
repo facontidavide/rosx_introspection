@@ -20,12 +20,12 @@ class MsgpackMessageWriter : public MessageWriter {
 
  private:
   void ensureCapacity(size_t additional);
-  void writeKey(const FieldLeaf& leaf);
+  /// Also makes room for the value that follows.
+  void writeKey(const FieldLeaf& leaf, size_t value_size);
 
   std::vector<uint8_t>* _output;
   size_t _offset = 0;
   uint32_t _count = 0;
-  std::string _key_buf;
 };
 
 }  // namespace RosMsgParser

@@ -22,6 +22,7 @@
  */
 #pragma once
 
+#include <functional>
 #include <unordered_set>
 
 #include "rosx_introspection/deserializer.hpp"
@@ -47,6 +48,32 @@ struct FlatMessage {
 };
 
 enum SchemaFormat { ROS_MSG, DDS_IDL };
+
+enum class SequenceAction {
+  VISIT,       ///< walk the elements and pass them to the writer, as usual
+  COUNT_ONLY,  ///< the writer gets no event for the elements
+};
+
+/// Options of a single call to Parser::walkSchema().
+struct WalkOptions {
+  /// Asked once per sequence, bounded or not, with its number of elements, zero included, before the first of
+  /// them is read. Fixed-size arrays are never offered. leaf.node is the sequence; leaf.index_array holds the
+  /// indices of the arrays around it, except those whose elements have a @key: their keys are in
+  /// leaf.key_suffixes, and index_array can be empty. Not asked for sequences whose content would not reach the
+  /// writer anyway: inside a discarded array, a COUNT_ONLY sequence, or a struct that is a case of a union.
+  ///
+  /// COUNT_ONLY suppresses writeBlob() and the beginStruct() / endStruct() of the elements too. Such a
+  /// sequence, whatever its length and that of the arrays inside it, does not make walkSchema() return
+  /// false: that is for the arrays that the writer should have received and were cut or discarded.
+  std::function<SequenceAction(const FieldLeaf& leaf, uint32_t count)> on_sequence;
+
+  /// Diagnostic only. If not null, incremented by the number of array elements that were stepped over at
+  /// once. Blobs do not count, nor do the elements of a COUNT_ONLY sequence that had to be read. Not
+  /// synchronized: walks that run at the same time need a counter each.
+  uint64_t* skipped_elements = nullptr;
+};
+
+class WalkPlan;
 
 class Parser {
  public:
@@ -113,6 +140,7 @@ class Parser {
 
   /**
    * @brief getSchema provides some metadata amount a registered ROSMessage.
+   * Do not modify it, nor what getMessageByType() returns: the parser reads it only when it is constructed.
    */
   const std::shared_ptr<MessageSchema>& getSchema() const;
 
@@ -170,15 +198,13 @@ class Parser {
   /// This is the unified deserialization path used by deserialize() and deserializeIntoJson().
   bool walkSchema(Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer) const;
 
- private:
-  struct WalkState {
-    Deserializer* deserializer;
-    MessageWriter* writer;
-    std::string string_buffer;  // each string is read here, and handed to the writer by reference
-    bool entire_message_parsed = true;
-  };
+  /// Same as above, with options for this call.
+  bool walkSchema(
+      Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer, const WalkOptions& options) const;
 
-  void walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkState& state) const;
+ private:
+  template <typename Source>
+  class Walker;
 
  public:
   /// Change where the warning messages are displayed.
@@ -187,18 +213,8 @@ class Parser {
   }
 
  private:
-  struct DeserializeState {
-    FlatMessage* flat;
-    Deserializer* deserializer;
-    bool entire_message_parsed = true;
-    size_t value_index = 0;
-    size_t blob_index = 0;
-    size_t blob_storage_index = 0;
-  };
-
-  void deserializeImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, DeserializeState& state) const;
-
   std::shared_ptr<MessageSchema> _schema;
+  std::shared_ptr<const WalkPlan> _walk_plan;  // points into _schema
 
   std::ostream* _global_warnings;
 

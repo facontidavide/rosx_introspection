@@ -23,11 +23,14 @@
 
 #include "rosx_introspection/ros_parser.hpp"
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <type_traits>
+#include <typeinfo>
 
 #include "rosx_introspection/flat_message_writer.hpp"
+#include "walk_plan.hpp"
 
 #ifdef ROSX_HAS_JSON
 #include "rapidjson/document.h"
@@ -62,27 +65,10 @@ static const std::string* enumNameForDDSCompatValue(const EnumDefinition* enum_d
 // "[" "]"). A field can be reached through several @key levels (e.g. an outer
 // "ArmID:3" and an inner "J1"); the values accumulate in order and are rolled
 // back per scope by resizing key_suffixes.
-static void pushKeySuffix(FieldLeaf& leaf, const char* data, int len) {
-  KeySuffix ks;
-  ks.assign(data, static_cast<size_t>(len));
-  leaf.key_suffixes.push_back(ks);
-}
-
-// True if `field`'s type is a struct that declares at least one @key member.
-static bool structHasKey(const ROSField& field, const RosMessageLibrary& library) {
-  if (field.type().isBuiltin()) {
-    return false;
-  }
-  auto msg = field.getMessagePtr(library);
-  if (!msg) {
-    return false;
-  }
-  for (const auto& f : msg->fields()) {
-    if (!f.isConstant() && f.isKey()) {
-      return true;
-    }
-  }
-  return false;
+static void pushKeySuffix(FieldLeaf& leaf, const std::string& value) {
+  KeySuffix suffix;
+  suffix.assign(value.data(), value.size());
+  leaf.key_suffixes.push_back(suffix);
 }
 
 Parser::Parser(const std::string& topic_name, const ROSType& msg_type, const std::string& definition,
@@ -99,6 +85,7 @@ Parser::Parser(const std::string& topic_name, const ROSType& msg_type, const std
     auto parsed_msgs = ParseMessageDefinitions(definition, msg_type);
     _schema = BuildMessageSchema(topic_name, parsed_msgs);
   }
+  _walk_plan = std::make_shared<const WalkPlan>(*_schema);
 }
 
 const std::shared_ptr<MessageSchema>& Parser::getSchema() const {
@@ -118,282 +105,539 @@ ROSMessage::Ptr Parser::getMessageByType(const ROSType& type) const {
 // Unified schema walk: walkSchema()
 //=============================================================================
 
-bool Parser::walkSchema(Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer) const {
-  deserializer->init(buffer);
+namespace {
 
-  WalkState state;
-  state.deserializer = deserializer;
-  state.writer = writer;
+/// Calls func(U{}) with the unsigned type of the given size.
+template <typename Func>
+void withWidth(uint8_t width, Func&& func) {
+  switch (width) {
+    case 1:
+      return func(uint8_t{});
+    case 2:
+      return func(uint16_t{});
+    case 4:
+      return func(uint32_t{});
+    default:
+      return func(uint64_t{});
+  }
+}
+
+/// Reads through the virtual interface: any deserializer.
+struct VirtualSource {
+  Deserializer& deserializer;
+
+  Variant value(BuiltinType type) {
+    return deserializer.deserialize(type);
+  }
+  /// Call func(i, value) for each of the next `count` values.
+  template <typename Func>
+  void values(const WalkOp& op, uint32_t count, Func&& func) {
+    const BuiltinType type = op.field->type().typeID();  // op.type does not tell BYTE from UINT8
+    for (uint32_t i = 0; i < count; i++) {
+      func(i, deserializer.deserialize(type));
+    }
+  }
+  uint32_t length() {
+    return deserializer.deserializeUInt32();
+  }
+  void string(std::string& out) {
+    deserializer.deserializeString(out);
+  }
+  bool hasOptionalMember() {
+    return deserializer.hasOptionalMember();
+  }
+  const uint8_t* position() const {
+    return deserializer.getCurrentPtr();
+  }
+  size_t bytesLeft() const {
+    return deserializer.bytesLeft();
+  }
+  void jump(size_t bytes) {
+    deserializer.jump(bytes);
+  }
+};
+
+/// The same, for a NanoCDR_Deserializer: works on its decoder, so that reading a value is inlined.
+struct CdrSource {
+  NanoCDR_Deserializer& deserializer;
+  nanocdr::Decoder& decoder;
+
+  Variant value(BuiltinType type) {
+    return deserializer.deserialize(type);
+  }
+  template <typename Func>
+  void values(const WalkOp& op, uint32_t count, Func&& func) {
+    withWidth(op.width, [&](auto width) {
+      using Bits = decltype(width);
+      const auto normalize = [&](Bits bits) { return op.type == BOOL ? Bits(bits != 0) : bits; };
+      Variant value;
+      if (const uint8_t* data = decoder.take(sizeof(Bits), count)) {
+        for (uint32_t i = 0; i < count; i++) {
+          value.assignBits(op.type, normalize(decoder.load<Bits>(data + i * sizeof(Bits))));
+          func(i, value);
+        }
+        return;
+      }
+      for (uint32_t i = 0; i < count; i++) {  // the message is cut: up to the last value that is there
+        Bits bits;
+        decoder.decode(bits);
+        value.assignBits(op.type, normalize(bits));
+        func(i, value);
+      }
+    });
+  }
+  uint32_t length() {
+    uint32_t out;
+    decoder.decode(out);
+    return out;
+  }
+  void string(std::string& out) {
+    decoder.decode(out);
+  }
+  bool hasOptionalMember() {
+    return decoder.hasMember();
+  }
+  const uint8_t* position() const {
+    return decoder.currentBuffer().data();
+  }
+  size_t bytesLeft() const {
+    return decoder.currentBuffer().size();
+  }
+  void jump(size_t bytes) {
+    decoder.jump(bytes);
+  }
+};
+
+/// What is known about the padding of the encoding that is being read.
+enum class Padding {
+  UNKNOWN,    ///< elements are never stepped over
+  NONE,       ///< ROS 1
+  PLAIN_CDR,  ///< each value is aligned to its own size, from the end of the 4-byte header
+};
+
+}  // namespace
+
+/// A single walk: runs the program of the schema.
+template <typename Source>
+class Parser::Walker {
+ public:
+  Walker(
+      const Parser& parser, Source source, Span<const uint8_t> buffer, MessageWriter* writer,
+      const WalkOptions& options, Padding padding, std::string& string_buffer)
+      : _parser(parser),
+        _source(source),
+        _buffer(buffer),
+        _writer(writer),
+        _options(options),
+        _padding(padding),
+        _string(string_buffer),
+        _max_array_size(static_cast<int32_t>(parser._max_array_size)) {}
+
+  /// Return false if an array that the writer should have received was cut or discarded.
+  bool run() {
+    _leaf.node = _parser._schema->field_tree.croot();
+    walk(_parser._walk_plan->root(), true);
+    return _entire_message_parsed;
+  }
+
+ private:
+  void walk(const WalkProgram* program, bool store) {
+    if (!program) {
+      throw std::runtime_error("walkSchema: the definition of a type is missing");
+    }
+    walk(program->data(), program->data() + program->size(), store);
+  }
+
+  /// If not `store`, the values are read only to move forward.
+  void walk(const WalkOp* op, const WalkOp* const end, bool store) {
+    for (; op != end; op++) {
+      if (_max_array_size == 0 && op->kind <= WalkOp::STRUCT && op->kind != WalkOp::END) {
+        op += walkWithoutValues(*op, store);
+        continue;
+      }
+      switch (op->kind) {
+        case WalkOp::VALUES:
+          if (store) {
+            _source.values(*op, op->count, [&](uint32_t i, const Variant& value) {
+              _leaf.node = op->node + i;
+              _writer->writeValue(_leaf, value);
+            });
+          } else {
+            _source.values(*op, op->count, [](uint32_t, const Variant&) {});
+          }
+          break;
+        case WalkOp::TIME_VALUE:
+        case WalkOp::STRING_VALUE:
+        case WalkOp::ENUM:
+        case WalkOp::UNION:
+          if (store) {
+            _leaf.node = op->node;
+          }
+          readValue(*op, op->kind, store);
+          break;
+        case WalkOp::BEGIN:
+          if (!_silent) {
+            _writer->beginStruct(*op->field);
+          }
+          break;
+        case WalkOp::END:
+          if (!_silent) {
+            _writer->endStruct();
+          }
+          break;
+        case WalkOp::STRUCT:
+          walkStruct(*op, op->body, store && op->has_nodes);
+          break;
+        case WalkOp::ARRAY:
+          if (store) {
+            _leaf.node = op->node;
+          }
+          walkArray(*op, store);
+          break;
+        case WalkOp::OPTIONAL:
+          _padding = Padding::UNKNOWN;  // the member has an alignment origin of its own
+          if (!_source.hasOptionalMember()) {
+            op += op->count;
+          }
+          break;
+        case WalkOp::KEY:
+          readKey(*op->field);
+          break;
+        case WalkOp::FORGET_KEYS:
+          _leaf.key_suffixes.resize(_leaf.key_suffixes.size() - op->count);
+          break;
+      }
+    }
+  }
+
+  /// With max_array_size 0, single values are treated as arrays of 1 element: discarded, or a blob if it is a
+  /// byte. Return the number of operations that were done, besides this one.
+  uint32_t walkWithoutValues(const WalkOp& op, bool store) {
+    if (op.kind == WalkOp::VALUES && op.width == 1) {
+      for (uint32_t i = 0; i < op.count; i++) {
+        _leaf.node = store ? op.node + i : _leaf.node;
+        readBlob(1, store);
+      }
+      return 0;
+    }
+    _entire_message_parsed = false;
+    if (op.kind == WalkOp::BEGIN) {
+      if (!_silent) {
+        _writer->beginStruct(*op.field);
+      }
+      walk(&op + 1, &op + op.count, false);
+      if (!_silent) {
+        _writer->endStruct();
+      }
+      return op.count;
+    }
+    if (op.kind == WalkOp::VALUES) {
+      _source.values(op, op.count, [](uint32_t, const Variant&) {});
+    } else {
+      readValue(op, op.kind, false);
+    }
+    return 0;
+  }
+
+  /// @key fields are read first, and become part of the path of the others.
+  void readKey(const ROSField& field) {
+    if (field.type().typeID() == STRING) {
+      _source.string(_string);
+      pushKeySuffix(_leaf, _string);
+    } else if (field.getEnum()) {
+      const auto value = _source.value(INT32).template convert<int32_t>();
+      const std::string* name = enumNameForDDSCompatValue(field.getEnum(), value);
+      pushKeySuffix(_leaf, name ? *name : std::to_string(value));
+    } else {
+      const auto value = _source.value(field.type().typeID()).template convert<int64_t>();
+      _string.assign(field.name()).append(1, ':').append(std::to_string(value));
+      pushKeySuffix(_leaf, _string);
+    }
+  }
+
+  void walkArray(const WalkOp& op, bool store) {
+    if (op.array_size != -1) {
+      readArray(op, op.array_size, store);
+      return;
+    }
+
+    // CDR sequence length is unsigned; assigning it to int32_t directly can wrap
+    // negative and slip past the _max_array_size guard below. Reject a length
+    // that could not fit in the remaining buffer, or in 31 bits, instead.
+    const uint32_t declared_size = _source.length();
+    if (declared_size > _source.bytesLeft() || declared_size > INT32_MAX) {
+      throw std::runtime_error("Buffer overrun in walkSchema (declared sequence length exceeds remaining bytes)");
+    }
+    const auto count = static_cast<int32_t>(declared_size);
+
+    if (store && _options.on_sequence && _options.on_sequence(_leaf, declared_size) == SequenceAction::COUNT_ONLY) {
+      // Nothing of the elements reaches the writer, and what was not wanted is not reported as missing.
+      const bool saved_entire_message_parsed = _entire_message_parsed;
+      _silent = true;
+      readArray(op, count, false);
+      _silent = false;
+      _entire_message_parsed = saved_entire_message_parsed;
+      return;
+    }
+    readArray(op, count, store);
+  }
+
+  void readArray(const WalkOp& op, int32_t count, bool store) {
+    const size_t index_position = _leaf.index_array.size();
+    if (op.push_index) {
+      // One index per dimension
+      _leaf.index_array.resize(index_position + std::max<size_t>(1, op.field->arrayDimensions().size()));
+    }
+
+    const bool is_byte = op.width == 1;
+    const bool is_blob_sequence =
+        is_byte && op.array_size == -1 && static_cast<size_t>(count) > _parser._byte_sequence_blob_min;
+    if (is_blob_sequence || (is_byte && count > _max_array_size)) {
+      readBlob(count, store);
+    } else {
+      int32_t stored = store ? count : 0;
+      if (count > _max_array_size) {
+        stored = (store && !_parser._discard_large_array) ? _max_array_size : 0;
+        _entire_message_parsed = false;
+      }
+      if (stored > 0) {
+        readElements(op, static_cast<uint32_t>(stored), index_position, true);
+      }
+      // The rest is read only to move forward. If nobody expects the beginStruct() / endStruct() of the
+      // elements either, they can be stepped over.
+      if (const auto rest = static_cast<uint32_t>(count - stored)) {
+        const bool can_skip = op.packed_width != 0 && (op.element == WalkOp::VALUES || _silent);
+        if (!can_skip || !skipElements(op, rest)) {
+          readElements(op, rest, index_position, false);
+        }
+      }
+    }
+
+    if (op.push_index) {
+      _leaf.index_array.resize(index_position);
+    }
+  }
+
+  void readBlob(int32_t size, bool store) {
+    if (static_cast<size_t>(size) > _source.bytesLeft()) {
+      throw std::runtime_error("Buffer overrun in walkSchema (blob)");
+    }
+    if (store) {
+      _writer->writeBlob(_leaf, Span<const uint8_t>(_source.position(), size));
+    }
+    _source.jump(size);
+  }
+
+  void readElements(const WalkOp& op, uint32_t count, size_t index_position, bool store) {
+    if (op.element == WalkOp::VALUES) {
+      if (store) {
+        _source.values(op, count, [&](uint32_t i, const Variant& value) {
+          setIndex(op, i, index_position);
+          _writer->writeValue(_leaf, value);
+        });
+      } else {
+        _source.values(op, count, [](uint32_t, const Variant&) {});
+      }
+      return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+      if (store) {
+        setIndex(op, i, index_position);
+      }
+      if (op.element == WalkOp::STRUCT) {
+        walkStruct(op, op.body, store && op.has_nodes);
+      } else {
+        readValue(op, op.element, store);
+      }
+    }
+  }
+
+  /// A single value of any kind but VALUES, BEGIN and END.
+  void readValue(const WalkOp& op, WalkOp::Kind kind, bool store) {
+    switch (kind) {
+      case WalkOp::STRING_VALUE:
+        _source.string(_string);
+        if (store) {
+          _writer->writeString(_leaf, _string);
+        }
+        break;
+      case WalkOp::TIME_VALUE: {
+        const Variant value = _source.value(op.type);
+        if (store) {
+          _writer->writeValue(_leaf, value);
+        }
+      } break;
+      case WalkOp::ENUM: {
+        const auto value = _source.value(INT32).template convert<int32_t>();
+        if (store) {
+          const std::string* name = enumNameForDDSCompatValue(op.field->getEnum(), value);
+          static const std::string empty_str;
+          _writer->writeEnum(_leaf, value, name ? *name : empty_str);
+        }
+      } break;
+      case WalkOp::UNION:
+        readUnion(op, store);
+        break;
+      default:
+        walkStruct(op, op.body, store && op.has_nodes);
+        break;
+    }
+  }
+
+  void setIndex(const WalkOp& op, uint32_t i, size_t index_position) {
+    if (!op.push_index) {
+      return;
+    }
+    const auto& dims = op.field->arrayDimensions();
+    if (dims.size() > 1) {
+      // Compute multi-dimensional indices from flat index
+      for (int d = static_cast<int>(dims.size()) - 1; d >= 0; d--) {
+        _leaf.index_array[index_position + d] = static_cast<uint16_t>(i % dims[d]);
+        i /= dims[d];
+      }
+    } else {
+      _leaf.index_array[index_position] = static_cast<uint16_t>(i);
+    }
+  }
+
+  void walkStruct(const WalkOp& op, const WalkProgram* body, bool store) {
+    if (!_silent) {
+      _writer->beginStruct(*op.field);
+    }
+    walk(body, store);
+    if (!_silent) {
+      _writer->endStruct();
+    }
+  }
+
+  void readUnion(const WalkOp& op, bool store) {
+    const DiscriminatedUnion& definition = *op.field->getUnion();
+    const BuiltinType discriminant_type = toBuiltinType(definition.discriminant_type);
+    std::string discriminant;
+    if (discriminant_type == OTHER) {
+      const auto value = _source.value(INT32).template convert<int32_t>();
+      const auto& enums = _parser._schema->enum_library;
+      const auto enum_it = enums.find(ROSType(definition.discriminant_type));
+      if (enum_it != enums.end()) {
+        for (const auto& enumerator : enum_it->second.values) {
+          if (enumerator.value == value) {
+            discriminant = enumerator.name;
+            break;
+          }
+        }
+      }
+      if (discriminant.empty()) {
+        discriminant = std::to_string(value);
+      }
+    } else {
+      discriminant = std::to_string(_source.value(discriminant_type).template convert<int64_t>());
+    }
+
+    const UnionCaseField* active_case = nullptr;
+    const auto case_it = definition.cases.find(discriminant);
+    if (case_it != definition.cases.end()) {
+      active_case = &case_it->second;
+    } else if (definition.default_case) {
+      active_case = &*definition.default_case;
+    } else {
+      return;
+    }
+
+    if (active_case->type.typeID() == STRING) {
+      _source.string(_string);
+      if (store) {
+        _writer->writeString(_leaf, _string);
+      }
+    } else if (active_case->type.isBuiltin()) {
+      const Variant value = _source.value(active_case->type.typeID());
+      if (store) {
+        _writer->writeValue(_leaf, value);
+      }
+    } else if (const WalkProgram* body = _parser._walk_plan->unionCase(active_case)) {
+      // The field tree intentionally models a DDS union as a single leaf node: it
+      // does NOT contain child nodes for the members of the union's active-case
+      // struct (see recursiveTreeCreator in idl_parser.cpp / ros_message.cpp,
+      // which does not recurse into union cases). We must still walk the case
+      // struct so its bytes are consumed and the CDR cursor stays aligned, but
+      // there is no cached path to emit values against, so do not store them.
+      walkStruct(op, body, false);
+    }
+  }
+
+  /// Step over the next `count` elements of `field` at once. False, and nothing is consumed, if the padding
+  /// before them is not known or if they do not fit in what is left of the buffer.
+  bool skipElements(const WalkOp& op, uint32_t count) {
+    if (_padding == Padding::UNKNOWN) {
+      return false;
+    }
+    const auto offset = static_cast<size_t>(_source.position() - _buffer.data());
+    if (offset > _buffer.size()) {
+      return false;
+    }
+    const size_t left = _buffer.size() - offset;
+    // The 4 bytes of the CDR header do not count for the alignment.
+    const size_t padding = (_padding == Padding::PLAIN_CDR) ? (size_t{4} - offset) & (op.packed_width - 1) : 0;
+    const uint64_t bytes = op.packed_size * count;  // at most 31 and 32 bits
+    if (padding > left || bytes > left - padding) {
+      return false;
+    }
+    _source.jump(padding + static_cast<size_t>(bytes));
+    if (_options.skipped_elements) {
+      *_options.skipped_elements += count;
+    }
+    return true;
+  }
+
+  const Parser& _parser;
+  Source _source;
+  const Span<const uint8_t> _buffer;
+  MessageWriter* const _writer;
+  const WalkOptions& _options;
+  Padding _padding;
+  std::string& _string;  // each string is read here, and handed to the writer by reference
+  const int32_t _max_array_size;
+  FieldLeaf _leaf;
+  bool _silent = false;  // inside a COUNT_ONLY sequence: no event at all
+  bool _entire_message_parsed = true;
+};
+
+bool Parser::walkSchema(Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer) const {
+  static const WalkOptions no_options;
+  return walkSchema(buffer, deserializer, writer, no_options);
+}
+
+bool Parser::walkSchema(
+    Span<const uint8_t> buffer, Deserializer* deserializer, MessageWriter* writer, const WalkOptions& options) const {
+  deserializer->init(buffer);
 
   // The capacity of the string buffer carries over from one walk to the next on the same thread, so a
   // steady stream of messages allocates nothing for its strings. Each walk owns the buffer while it runs:
   // a walk started from inside writeString() finds an empty one and leaves the caller's string alone.
   thread_local std::string spare_buffer;
-  state.string_buffer = std::move(spare_buffer);
+  std::string string_buffer = std::move(spare_buffer);
 
-  FieldLeaf rootnode;
-  rootnode.node = _schema->field_tree.croot();
-  auto root_msg = _schema->field_tree.croot()->value()->getMessagePtr(_schema->msg_library);
+  const auto walk = [&](auto source, Padding padding) {
+    return Walker<decltype(source)>(*this, source, buffer, writer, options, padding, string_buffer).run();
+  };
 
-  walkImpl(root_msg.get(), rootnode, true, state);
+  // Shortcuts only for these exact classes: a derived one may read the bytes in another way, or need to see
+  // every value.
+  bool entire_message_parsed = false;
+  const auto& deserializer_type = typeid(*deserializer);
+  if (deserializer_type == typeid(NanoCDR_Deserializer)) {
+    // Big or little endian. init() refused a buffer without header.
+    const bool is_plain = buffer[0] == 0 && buffer[1] <= 1;
+    auto& cdr = static_cast<NanoCDR_Deserializer&>(*deserializer);
+    CdrSource source{cdr, *cdr._cdr_decoder};
+    entire_message_parsed = walk(source, is_plain ? Padding::PLAIN_CDR : Padding::UNKNOWN);
+  } else {
+    const bool is_ros1 = deserializer_type == typeid(ROS_Deserializer);
+    entire_message_parsed = walk(VirtualSource{*deserializer}, is_ros1 ? Padding::NONE : Padding::UNKNOWN);
+  }
   writer->finish();
 
-  spare_buffer = std::move(state.string_buffer);
-  return state.entire_message_parsed;
-}
-
-// Opt A: Direct method instead of std::function (eliminates type erasure + indirect call)
-// Opt B: FieldLeaf by reference with save/restore (eliminates SmallVector + string copy per field)
-// Opt C: snprintf for key suffixes (eliminates std::to_string temporaries)
-void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkState& state) const {
-  auto* deserializer = state.deserializer;
-  auto* writer = state.writer;
-  size_t index_s = 0;
-
-  // --- @key fields: process first, add path suffixes ---
-  for (size_t fi = 0; fi < msg->fields().size(); fi++) {
-    const ROSField& field = msg->field(fi);
-    if (field.isConstant() || !field.isKey()) {
-      continue;
-    }
-
-    char buf[96];
-    if (field.type().typeID() == STRING) {
-      std::string& str = state.string_buffer;
-      deserializer->deserializeString(str);
-      pushKeySuffix(leaf, str.data(), static_cast<int>(str.size()));
-    } else if (field.getEnum() != nullptr) {
-      Variant var = deserializer->deserialize(INT32);
-      int32_t enum_int = var.convert<int32_t>();
-      const std::string* enum_name = enumNameForDDSCompatValue(field.getEnum(), enum_int);
-      if (enum_name) {
-        pushKeySuffix(leaf, enum_name->data(), static_cast<int>(enum_name->size()));
-      } else {
-        int len = snprintf(buf, sizeof(buf), "%d", enum_int);
-        pushKeySuffix(leaf, buf, len);
-      }
-    } else if (field.type().isBuiltin()) {
-      Variant var = deserializer->deserialize(field.type().typeID());
-      int len = snprintf(buf, sizeof(buf), "%s:%ld", field.name().c_str(), (long)var.convert<int64_t>());
-      pushKeySuffix(leaf, buf, len);
-    }
-  }
-
-  // Save leaf state for restore after each field (Opt B)
-  const auto* saved_node = leaf.node;
-  const auto saved_idx_size = leaf.index_array.size();
-  const auto saved_key_suffix_size = leaf.key_suffixes.size();
-
-  // --- Process non-key fields ---
-  for (const ROSField& field : msg->fields()) {
-    bool DO_STORE = store;
-    if (field.isConstant()) {
-      continue;
-    }
-    if (field.isKey()) {
-      index_s++;
-      continue;
-    }
-
-    const ROSType& field_type = field.type();
-
-    if (field.isOptional()) {
-      if (!deserializer->hasOptionalMember()) {
-        index_s++;
-        continue;
-      }
-    }
-
-    // Mutate leaf in-place instead of copying (Opt B).
-    //
-    // The field tree intentionally models a DDS union as a single leaf node: it
-    // does NOT contain child nodes for the members of the union's active-case
-    // struct (see recursiveTreeCreator in idl_parser.cpp / ros_message.cpp,
-    // which does not recurse into union cases). When deserialization resolves a
-    // union case to a struct and walks it, saved_node therefore has no child for
-    // index_s. We must still walk the case struct so its bytes are consumed and
-    // the CDR cursor stays aligned, but there is no cached path to emit values
-    // against, so descend in non-storing mode and keep leaf.node valid.
-    if (index_s < saved_node->children().size()) {
-      leaf.node = saved_node->child(index_s);
-    } else {
-      leaf.node = saved_node;
-      DO_STORE = false;
-    }
-
-    int32_t array_size = field.arraySize();
-    if (array_size == -1) {
-      // CDR sequence length is unsigned; assigning it to int32_t directly can wrap
-      // negative and slip past the _max_array_size guard below. Reject a length
-      // that could not fit in the remaining buffer, or in array_size, instead.
-      const uint32_t declared_size = deserializer->deserializeUInt32();
-      if (declared_size > deserializer->bytesLeft() || declared_size > INT32_MAX) {
-        throw std::runtime_error("Buffer overrun in walkSchema (declared sequence length exceeds remaining bytes)");
-      }
-      array_size = static_cast<int32_t>(declared_size);
-    }
-
-    const bool is_array = field.isArray();
-    const auto& dims = field.arrayDimensions();
-    const bool is_multidim = dims.size() > 1;
-
-    // A sequence/array of keyed structs identifies its elements by @key value
-    // rather than by position, so the numeric index is suppressed: the
-    // element's @key fills the bracket instead (see cachePathsImpl).
-    const bool elem_keyed = is_array && structHasKey(field, _schema->msg_library);
-    const bool push_index = is_array && !elem_keyed;
-
-    if (push_index) {
-      if (is_multidim) {
-        // Push one index entry per dimension
-        for (size_t d = 0; d < dims.size(); d++) {
-          leaf.index_array.push_back(0);
-        }
-      } else {
-        leaf.index_array.push_back(0);
-      }
-    }
-
-    bool IS_BLOB = field.arraySize() == -1 && field_type.isBuiltin() && builtinSize(field_type.typeID()) == 1 &&
-                   static_cast<size_t>(array_size) > _byte_sequence_blob_min;
-
-    if (!IS_BLOB && array_size > static_cast<int32_t>(_max_array_size)) {
-      if (builtinSize(field_type.typeID()) == 1) {
-        IS_BLOB = true;
-      } else {
-        if (_discard_large_array) {
-          DO_STORE = false;
-        }
-        state.entire_message_parsed = false;
-      }
-    }
-
-    if (IS_BLOB) {
-      if (static_cast<size_t>(array_size) > deserializer->bytesLeft()) {
-        throw std::runtime_error("Buffer overrun in walkSchema (blob)");
-      }
-      if (DO_STORE) {
-        writer->writeBlob(leaf, Span<const uint8_t>(deserializer->getCurrentPtr(), array_size));
-      }
-      deserializer->jump(array_size);
-    } else {
-      bool DO_STORE_ARRAY = DO_STORE;
-      for (int i = 0; i < array_size; i++) {
-        // Roll back @key brackets pushed by the previous keyed element so they
-        // do not accumulate across iterations of the sequence.
-        if (elem_keyed) {
-          leaf.key_suffixes.resize(saved_key_suffix_size);
-        }
-        if (DO_STORE_ARRAY && i >= static_cast<int32_t>(_max_array_size)) {
-          DO_STORE_ARRAY = false;
-        }
-        if (push_index && DO_STORE_ARRAY) {
-          if (is_multidim) {
-            // Compute multi-dimensional indices from flat index
-            int flat = i;
-            for (int d = static_cast<int>(dims.size()) - 1; d >= 0; d--) {
-              leaf.index_array[saved_idx_size + d] = flat % dims[d];
-              flat /= dims[d];
-            }
-          } else {
-            leaf.index_array.back() = i;
-          }
-        }
-
-        if (field.getEnum() != nullptr) {
-          Variant var = deserializer->deserialize(INT32);
-          if (DO_STORE_ARRAY) {
-            int32_t enum_int = var.convert<int32_t>();
-            const std::string* enum_name = enumNameForDDSCompatValue(field.getEnum(), enum_int);
-            static const std::string empty_str;
-            writer->writeEnum(leaf, enum_int, enum_name ? *enum_name : empty_str);
-          }
-        } else if (field.getUnion() != nullptr) {
-          const auto* union_def = field.getUnion();
-          auto disc_type = toBuiltinType(union_def->discriminant_type);
-          std::string disc_value_str;
-
-          if (disc_type == OTHER) {
-            Variant disc_var = deserializer->deserialize(INT32);
-            int32_t disc_int = disc_var.convert<int32_t>();
-            auto enum_it = _schema->enum_library.find(ROSType(union_def->discriminant_type));
-            if (enum_it != _schema->enum_library.end()) {
-              for (const auto& ev : enum_it->second.values) {
-                if (ev.value == disc_int) {
-                  disc_value_str = ev.name;
-                  break;
-                }
-              }
-            }
-            if (disc_value_str.empty()) {
-              char buf[32];
-              snprintf(buf, sizeof(buf), "%d", disc_int);
-              disc_value_str = buf;
-            }
-          } else {
-            Variant disc_var = deserializer->deserialize(disc_type);
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%ld", (long)disc_var.convert<int64_t>());
-            disc_value_str = buf;
-          }
-
-          auto case_it = union_def->cases.find(disc_value_str);
-          const UnionCaseField* active_case = nullptr;
-          if (case_it != union_def->cases.end()) {
-            active_case = &case_it->second;
-          } else if (union_def->default_case) {
-            active_case = &union_def->default_case.value();
-          }
-
-          if (active_case) {
-            if (active_case->type.typeID() == STRING) {
-              std::string& str = state.string_buffer;
-              deserializer->deserializeString(str);
-              if (DO_STORE_ARRAY) {
-                writer->writeString(leaf, str);
-              }
-            } else if (active_case->type.isBuiltin()) {
-              Variant var = deserializer->deserialize(active_case->type.typeID());
-              if (DO_STORE_ARRAY) {
-                writer->writeValue(leaf, var);
-              }
-            } else {
-              auto case_msg_it = _schema->msg_library.find(active_case->type);
-              if (case_msg_it != _schema->msg_library.end()) {
-                writer->beginStruct(field);
-                walkImpl(case_msg_it->second.get(), leaf, DO_STORE_ARRAY, state);
-                writer->endStruct();
-              }
-            }
-          }
-        } else if (field_type.typeID() == STRING) {
-          std::string& str = state.string_buffer;
-          deserializer->deserializeString(str);
-          if (DO_STORE_ARRAY) {
-            writer->writeString(leaf, str);
-          }
-        } else if (field_type.isBuiltin()) {
-          Variant var = deserializer->deserialize(field_type.typeID());
-          if (DO_STORE_ARRAY) {
-            writer->writeValue(leaf, var);
-          }
-        } else {
-          auto msg_node = field.getMessagePtr(_schema->msg_library);
-          writer->beginStruct(field);
-          walkImpl(msg_node.get(), leaf, DO_STORE_ARRAY, state);
-          writer->endStruct();
-        }
-      }
-    }
-
-    // Restore leaf state (Opt B)
-    leaf.index_array.resize(saved_idx_size);
-    leaf.key_suffixes.resize(saved_key_suffix_size);
-    index_s++;
-  }
-
-  // Restore node pointer
-  leaf.node = saved_node;
+  spare_buffer = std::move(string_buffer);
+  return entire_message_parsed;
 }
 
 // Opt D: Estimate field count for pre-reservation

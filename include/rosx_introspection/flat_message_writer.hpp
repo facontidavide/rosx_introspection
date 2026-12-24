@@ -1,6 +1,6 @@
 #pragma once
 
-#include <memory>
+#include <cstddef>
 
 #include "rosx_introspection/message_writer.hpp"
 
@@ -12,7 +12,6 @@ class Parser;
 class FlatMessageWriter : public MessageWriter {
  public:
   FlatMessageWriter(FlatMessage* flat, int blob_policy);
-  ~FlatMessageWriter() override;
 
   FlatMessageWriter(const FlatMessageWriter&) = delete;
   FlatMessageWriter& operator=(const FlatMessageWriter&) = delete;
@@ -24,8 +23,11 @@ class FlatMessageWriter : public MessageWriter {
   void finish() override;
 
  private:
-  struct Impl;
-  std::unique_ptr<Impl> _impl;
+  FlatMessage* _flat;
+  bool _copy_blobs;
+  size_t _value_index = 0;
+  size_t _blob_index = 0;
+  size_t _blob_storage_index = 0;
 };
 
 }  // namespace RosMsgParser
