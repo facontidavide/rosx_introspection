@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "rosx_introspection/ros_message.hpp"
+#include "rosx_introspection/ros_parser.hpp"
 #include "rosx_introspection/stringtree_leaf.hpp"
 
 const std::string vector_def =
@@ -204,4 +205,99 @@ TEST(Parser, BoundedSequence) {
   EXPECT_FALSE(fixed.isUpperBound());
 
   EXPECT_FALSE(msg.field(3).isArray());
+}
+
+namespace {
+// Records what a schema walk hands to a MessageWriter.
+struct RecordingWriter : MessageWriter {
+  std::vector<std::string> values;  // "<field>=<value>"
+  std::vector<std::pair<std::string, std::vector<uint8_t>>> blobs;
+  void writeValue(const FieldLeaf& leaf, const Variant& value) override {
+    values.push_back(leaf.node->value()->name() + "=" + std::to_string(value.convert<int64_t>()));
+  }
+  void writeString(const FieldLeaf&, const std::string&) override {}
+  void writeEnum(const FieldLeaf&, int32_t, const std::string&) override {}
+  void writeBlob(const FieldLeaf& leaf, Span<const uint8_t> data) override {
+    blobs.emplace_back(leaf.node->value()->name(), std::vector<uint8_t>(data.begin(), data.end()));
+  }
+};
+}  // namespace
+
+TEST(Parser, ByteSequenceBlobThreshold) {
+  Parser parser("topic", ROSType("pkg/Bytes"), "uint8[] data\nint8[] small\nuint8[3] fixed\nint16[] words\n", ROS_MSG);
+  NanoCDR_Serializer serializer;
+  serializer.reset();
+  serializer.serializeUInt32(5);
+  for (int i = 0; i < 5; i++) {
+    serializer.serialize(UINT8, Variant(uint8_t(i)));
+  }
+  serializer.serializeUInt32(1);
+  serializer.serialize(INT8, Variant(int8_t(-1)));
+  for (int i = 0; i < 3; i++) {
+    serializer.serialize(UINT8, Variant(uint8_t(7)));
+  }
+  serializer.serializeUInt32(2);
+  serializer.serialize(INT16, Variant(int16_t(300)));
+  serializer.serialize(INT16, Variant(int16_t(301)));
+  const auto* data = reinterpret_cast<const uint8_t*>(serializer.getBufferData());
+  const Span<const uint8_t> buffer(data, serializer.getBufferSize());
+
+  // Default: off. Short byte sequences arrive one value per byte.
+  NanoCDR_Deserializer deserializer;
+  RecordingWriter plain;
+  ASSERT_TRUE(parser.walkSchema(buffer, &deserializer, &plain));
+  EXPECT_TRUE(plain.blobs.empty());
+  EXPECT_EQ(plain.values.size(), 5u + 1u + 3u + 2u);
+
+  // Threshold 0: every non-empty byte sequence is one blob; fixed arrays and wider
+  // sequences are unchanged.
+  parser.setByteSequenceBlobThreshold(0);
+  RecordingWriter blob;
+  ASSERT_TRUE(parser.walkSchema(buffer, &deserializer, &blob));
+  ASSERT_EQ(blob.blobs.size(), 2u);
+  EXPECT_EQ(blob.blobs[0].first, "data");
+  EXPECT_EQ(blob.blobs[0].second, (std::vector<uint8_t>{0, 1, 2, 3, 4}));
+  EXPECT_EQ(blob.blobs[1].first, "small");
+  EXPECT_EQ(blob.blobs[1].second, (std::vector<uint8_t>{0xff}));
+  EXPECT_EQ(blob.values, (std::vector<std::string>{"fixed=7", "fixed=7", "fixed=7", "words=300", "words=301"}));
+
+  // Threshold 2: only the 5-byte sequence passes it.
+  parser.setByteSequenceBlobThreshold(2);
+  RecordingWriter some;
+  ASSERT_TRUE(parser.walkSchema(buffer, &deserializer, &some));
+  ASSERT_EQ(some.blobs.size(), 1u);
+  EXPECT_EQ(some.blobs[0].first, "data");
+
+  // "More than": a sequence of exactly the threshold is not a blob.
+  parser.setByteSequenceBlobThreshold(5);
+  RecordingWriter none;
+  ASSERT_TRUE(parser.walkSchema(buffer, &deserializer, &none));
+  EXPECT_TRUE(none.blobs.empty());
+}
+
+TEST(Parser, MaxArraySizeUpTo65535) {
+  Parser parser("topic", ROSType("pkg/Bytes"), "float64[] values\n", ROS_MSG);
+  EXPECT_NO_THROW(parser.setMaxArrayPolicy(Parser::KEEP_LARGE_ARRAYS, 65535));
+  EXPECT_EQ(parser.maxArraySize(), 65535u);
+  EXPECT_THROW(parser.setMaxArrayPolicy(Parser::DISCARD_LARGE_ARRAYS, 65536), std::runtime_error);
+  EXPECT_EQ(parser.maxArraySize(), 65535u);  // unchanged by the refused call
+  EXPECT_EQ(parser.maxArrayPolicy(), Parser::KEEP_LARGE_ARRAYS);
+}
+
+// A length that does not fit in 31 bits must not reach the writer as a negative (or huge) size.
+TEST(Parser, SequenceLengthAbove31BitsShouldThrow) {
+  // Stands for a message of more than 2 GB.
+  struct HugeMessage : NanoCDR_Deserializer {
+    size_t bytesLeft() const override {
+      return size_t{0xffffffff};
+    }
+  };
+  Parser parser("topic", ROSType("pkg/Bytes"), "uint8[] data\n", ROS_MSG);
+  parser.setByteSequenceBlobThreshold(0);
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 0, 0, 0, 0x80};  // 2^31 elements
+  HugeMessage deserializer;
+  RecordingWriter writer;
+  EXPECT_THROW(
+      parser.walkSchema(Span<const uint8_t>(buffer.data(), buffer.size()), &deserializer, &writer), std::runtime_error);
+  EXPECT_TRUE(writer.blobs.empty());
 }
