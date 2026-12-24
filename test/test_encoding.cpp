@@ -375,6 +375,23 @@ TEST(NanoDeserializer, JumpPastTheEndShouldThrow) {
   EXPECT_EQ(deserializer.bytesLeft(), 0u);
 }
 
+// It returned a span that went past the end of the message.
+TEST(NanoDeserializer, CutByteSequenceShouldThrow) {
+  const std::vector<uint8_t> whole = {0, 1, 0, 0, 5, 0, 0, 0, 'a', 'b', 'c', 'd', 'e'};
+  for (size_t size = 4; size <= whole.size(); size++) {
+    const std::vector<uint8_t> buffer(whole.begin(), whole.begin() + size);
+    NanoCDR_Deserializer deserializer;
+    deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
+    if (size < whole.size()) {
+      EXPECT_THROW((void)deserializer.deserializeByteSequence(), std::runtime_error) << size << " bytes";
+    } else {
+      const auto bytes = deserializer.deserializeByteSequence();
+      EXPECT_EQ(std::string(bytes.begin(), bytes.end()), "abcde");
+      EXPECT_EQ(deserializer.bytesLeft(), 0u);
+    }
+  }
+}
+
 TEST(ParserFlatMessage, MessageCutAtAnyLengthShouldThrow) {
   const char* def =
       "uint8 flag\n"
