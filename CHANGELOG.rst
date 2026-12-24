@@ -2,6 +2,34 @@
 Changelog for package rosx_introspection
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+3.2.0 (2026-12-24)
+------------------
+* Faster parsing: 19 to 59 % less time per message in our benchmarks, with the same
+  output. The parser compiles the schema once into a flat list of operations, and reads
+  CDR values directly from the decoder; the ``FlatMessage`` and MessagePack writers avoid
+  temporary copies (#54).
+* The memory layout of ``Parser``, ``FlatMessageWriter`` and ``MsgpackMessageWriter``
+  changed: code that uses the library must be recompiled.
+* Discarded arrays whose values all have the same width are stepped over at once, instead
+  of being read (#54).
+* New overload of ``Parser::walkSchema()`` that takes ``WalkOptions``: the ``on_sequence``
+  callback can ask for the number of elements of a sequence only
+  (``SequenceAction::COUNT_ONLY``) (#54).
+* New ``Parser::setByteSequenceBlobThreshold()``: byte sequences above a given size are
+  passed whole to ``MessageWriter::writeBlob()``. Off by default (#52).
+* The limit of ``max_array_size`` is now 65535; it was 10000 (#52).
+* String values are read into a reused buffer, without an allocation per string (#51).
+* Fix: a CDR message cut in the padding before a value was read past its end. It is now
+  rejected with ``std::runtime_error`` (#53).
+* Fix: any byte other than 0 is read as ``true``; loading a ``bool`` from a byte other
+  than 0 and 1 was undefined behavior (#53).
+* Fix: a sequence length above 2^31-1 is rejected (#52).
+* Fix: a schema where the definition of a type is missing makes ``walkSchema()`` throw; it
+  dereferenced a null pointer (#54).
+* Fix: memory leak when a ``Variant`` that held a string was assigned a number (#54).
+* CI: remove Kilted, which is end of life.
+* Contributors: Davide Faconti
+
 3.1.3 (2026-11-03)
 ------------------
 * Fix: IDL annotation arguments may contain quoted text with commas, parentheses and
