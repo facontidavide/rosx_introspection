@@ -27,6 +27,7 @@ Changelog for package rosx_introspection
 * Fix: a schema where the definition of a type is missing makes ``walkSchema()`` throw; it
   dereferenced a null pointer (#54).
 * Fix: memory leak when a ``Variant`` that held a string was assigned a number (#54).
+* ``package.xml`` declares the license of the project, MPL-2.0; it said MIT (#46).
 * CI: remove Kilted, which is end of life.
 * Contributors: Davide Faconti
 

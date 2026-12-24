@@ -5,7 +5,7 @@
   <description>Parse any ROS/ROS2 message without compile-time information</description>
 
   <maintainer email="davide.faconti@gmail.com">Davide Faconti</maintainer>
-  <license>MIT</license>
+  <license file="LICENSE">MPL-2.0</license>
 
   <author email="davide.faconti@gmail.com">Davide Faconti</author>
 
