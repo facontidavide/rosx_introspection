@@ -79,7 +79,8 @@ class Parser {
   /// `min_size` elements is handed whole to MessageWriter::writeBlob, at any length and
   /// whatever max_array_size says: one call instead of one Variant per byte. Fixed-size
   /// arrays are not affected. Default: SIZE_MAX (off). 0 makes every non-empty byte
-  /// sequence a blob.
+  /// sequence a blob. Only for writers that implement writeBlob(): MsgpackMessageWriter does not, and
+  /// would drop these sequences. deserializeIntoJson() ignores this option.
   void setByteSequenceBlobThreshold(size_t min_size) {
     _byte_sequence_blob_min = min_size;
   }

@@ -218,9 +218,9 @@ void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkSt
     if (array_size == -1) {
       // CDR sequence length is unsigned; assigning it to int32_t directly can wrap
       // negative and slip past the _max_array_size guard below. Reject a length
-      // that could not fit in the remaining buffer instead.
+      // that could not fit in the remaining buffer, or in array_size, instead.
       const uint32_t declared_size = deserializer->deserializeUInt32();
-      if (declared_size > deserializer->bytesLeft()) {
+      if (declared_size > deserializer->bytesLeft() || declared_size > INT32_MAX) {
         throw std::runtime_error("Buffer overrun in walkSchema (declared sequence length exceeds remaining bytes)");
       }
       array_size = static_cast<int32_t>(declared_size);
@@ -262,7 +262,7 @@ void Parser::walkImpl(const ROSMessage* msg, FieldLeaf& leaf, bool store, WalkSt
     }
 
     if (IS_BLOB) {
-      if (array_size > static_cast<int32_t>(deserializer->bytesLeft())) {
+      if (static_cast<size_t>(array_size) > deserializer->bytesLeft()) {
         throw std::runtime_error("Buffer overrun in walkSchema (blob)");
       }
       if (DO_STORE) {
@@ -484,7 +484,7 @@ bool Parser::deserializeIntoJson(
         // See the matching guard in walkImpl: a CDR sequence length is unsigned
         // and must not be trusted past what the buffer actually has left.
         const uint32_t declared_size = deserializer->deserializeUInt32();
-        if (declared_size > deserializer->bytesLeft()) {
+        if (declared_size > deserializer->bytesLeft() || declared_size > INT32_MAX) {
           throw std::runtime_error("Buffer overrun in deserializeIntoJson (declared sequence length exceeds remaining bytes)");
         }
         array_size = static_cast<int32_t>(declared_size);
@@ -495,7 +495,7 @@ bool Parser::deserializeIntoJson(
           builtinSize(field_type.typeID()) == 1;
 
       if (skip_large_byte_array) {
-        if (array_size > static_cast<int32_t>(deserializer->bytesLeft())) {
+        if (static_cast<size_t>(array_size) > deserializer->bytesLeft()) {
           throw std::runtime_error("Buffer overrun in blob");
         }
         deserializer->jump(array_size);
