@@ -6,6 +6,7 @@
 
 #include "rosx_introspection/idl_parser.hpp"
 #include "rosx_introspection/ros_parser.hpp"
+#include "walk_support.hpp"
 
 using namespace RosMsgParser;
 
@@ -1791,6 +1792,97 @@ TEST(IDLDeserialize, TwoConsecutiveUnsetOptionals) {
   EXPECT_EQ(flat.value[1].second.convert<uint32_t>(), 0xABCDu);
 }
 
+// Values next to others of the same type are read together. Not across an optional member, that may be
+// absent, nor a @key, that is read before.
+TEST(IDLDeserialize, ValuesOfTheSameType) {
+  static const char* idl = R"(
+module M {
+  struct S {
+    unsigned long a;
+    unsigned long b;
+    @optional unsigned long c;
+    unsigned long d;
+    @key unsigned long id;
+    unsigned long e;
+    sequence<double> empty;
+    unsigned long f;
+  };
+};
+)";
+  Parser parser("s", ROSType("M/S"), idl, DDS_IDL);
+  using Values = std::vector<std::pair<std::string, uint32_t>>;
+
+  for (const bool present : {true, false}) {
+    std::vector<uint8_t> buffer = {0x00, 0x01, 0x00, 0x00};
+    const auto word = [&](uint32_t value) {
+      for (int i = 0; i < 4; i++) {
+        buffer.push_back(static_cast<uint8_t>(value >> (8 * i)));
+      }
+    };
+    word(9);  // id
+    word(1);
+    word(2);
+    word(present ? (4u << 16) | 1 : 1);  // header of c: its size is in the high half
+    if (present) {
+      word(3);
+    }
+    word(4);
+    word(5);
+    word(0);  // empty: its elements would be aligned to 8 bytes, but there are none
+    word(6);
+
+    Values expected = {{"s[id:9]/a", 1}, {"s[id:9]/b", 2}};
+    if (present) {
+      expected.emplace_back("s[id:9]/c", 3);
+    }
+    expected.insert(expected.end(), {{"s[id:9]/d", 4}, {"s[id:9]/e", 5}, {"s[id:9]/f", 6}});
+
+    FlatMessage flat;
+    NanoCDR_Deserializer deserializer;
+    ASSERT_TRUE(parser.deserialize(Span<const uint8_t>(buffer), &flat, &deserializer));
+    Values values;
+    for (const auto& [leaf, value] : flat.value) {
+      values.emplace_back(leaf.toStdString(), value.convert<uint32_t>());
+    }
+    EXPECT_EQ(values, expected);
+    EXPECT_EQ(deserializer.bytesLeft(), 0u);
+  }
+}
+
+// The parser looks into the cases of a union when it is constructed: that must end, and soon.
+TEST(IDLDeserialize, UnionCasesOfAnySize) {
+  // N contains itself: no message can have that case, but the others are good
+  static const char* endless = R"(
+module M {
+  struct N { long v; N kids[2]; };
+  union U switch (long) { case 0: long i; case 1: N n; };
+  struct T { long a; U u; };
+};
+)";
+  Parser parser("t", ROSType("M/T"), endless, DDS_IDL);
+  std::vector<uint8_t> buffer = {0, 1, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0};
+  FlatMessage flat;
+  NanoCDR_Deserializer deserializer;
+  ASSERT_TRUE(parser.deserialize(Span<const uint8_t>(buffer), &flat, &deserializer));
+  ASSERT_EQ(flat.value.size(), 2u);
+  EXPECT_EQ(flat.value[1].second.convert<int>(), 7);
+  buffer[8] = 1;
+  EXPECT_THROW(parser.deserialize(Span<const uint8_t>(buffer), &flat, &deserializer), std::runtime_error);
+
+  // 2^60 values, if they were counted one by one
+  std::string wide = "module M { struct L0 { octet x; };\n";
+  for (int i = 1; i <= 60; i++) {
+    const std::string inner = "L" + std::to_string(i - 1);
+    wide += "struct L" + std::to_string(i) + " { " + inner + " a; " + inner + " b; };\n";
+  }
+  wide +=
+      "struct C { sequence<L60> s; }; union U switch (long) { case 0: long i; case 1: C c; }; struct T { U u; }; };";
+  Parser wide_parser("t", ROSType("M/T"), wide, DDS_IDL);
+  buffer = {0, 1, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0};
+  ASSERT_TRUE(wide_parser.deserialize(Span<const uint8_t>(buffer), &flat, &deserializer));
+  EXPECT_EQ(flat.value.at(0).second.convert<int>(), 7);
+}
+
 // Multiple @key fields must all contribute to the path. Previously the single
 // key suffix overwrote, keeping only the last key (causing path collisions
 // between samples that differ only in an earlier key).
@@ -2082,4 +2174,139 @@ TEST(IDLKeyConvergence, NonKeyedSequenceUsesIndex) {
   auto paths = AllPaths(flat);
   EXPECT_EQ(paths[0], "p/items[0]/a");
   EXPECT_EQ(paths[1], "p/items[1]/a");
+}
+
+// Elements with a member that is not a plain value are read one by one, whatever its size on the wire.
+TEST(IDLDeserialize, SkippedElements) {
+  using namespace RosMsgParser::test;
+  static const char* idl = R"(
+module M {
+  enum Color { RED, GREEN };
+  union Number switch (long) { case 0: long i; case 1: float f; };
+  struct Plain { long a; long b[2][3]; };
+  struct Keyed { @key long id; long v; };
+  struct WithEnum { long a; Color c; };
+  struct WithUnion { Number n; };
+  struct WithOptional { @optional long a; };
+  struct Top {
+    sequence<Plain> plain;
+    sequence<Plain, 4> bounded;
+    sequence<Keyed> keyed;
+    sequence<WithEnum> with_enum;
+    sequence<Color> colors;
+    sequence<WithUnion> with_union;
+    sequence<WithOptional> with_optional;
+    sequence<double> after;
+    long tail;
+  };
+};
+)";
+  Parser parser("s", ROSType("M/Top"), idl, DDS_IDL);
+
+  NanoCDR_Serializer serializer;
+  const auto words = [&](std::initializer_list<uint32_t> values) {
+    for (const uint32_t value : values) {
+      serializer.serializeUInt32(value);
+    }
+  };
+  words({2});
+  for (uint32_t i = 0; i < 14; i++) {
+    words({i});
+  }
+  words({1, 0, 1, 2, 3, 4, 5, 6});   // bounded
+  words({2, 1, 10, 2, 20});          // keyed
+  words({2, 1, 0, 2, 1});            // with_enum
+  words({2, 0, 1});                  // colors
+  words({2, 0, 5, 0, 6});            // with_union
+  words({2, (4u << 16) | 1, 7, 1});  // with_optional: present (4 bytes), then absent (0 bytes)
+  words({2});                        // after
+  serializer.serialize(FLOAT64, Variant(1.5));
+  serializer.serialize(FLOAT64, Variant(2.5));
+  words({42});
+  const auto buffer = Bytes(serializer);
+
+  uint64_t skipped = 0;
+  WalkOptions options;
+  options.skipped_elements = &skipped;
+  options.on_sequence = [](const FieldLeaf&, uint32_t) { return SequenceAction::COUNT_ONLY; };
+  NanoCDR_Deserializer deserializer;
+  const auto result = Walk(parser, buffer, deserializer, options);
+  EXPECT_EQ(result.events, (std::vector<std::string>{"s/tail = INT32:42", "finish"}));
+  EXPECT_EQ(result.bytes_left, 0u);
+  // "plain" and "bounded". Not "after": an optional member was read before it.
+  EXPECT_EQ(skipped, 3u);
+
+  OneByOneDeserializer one_by_one;
+  EXPECT_EQ(result, Walk(parser, buffer, one_by_one, options));
+  options.on_sequence = nullptr;
+  const auto all = Walk(parser, buffer, deserializer, options);
+  EXPECT_EQ(all, Walk(parser, buffer, one_by_one, options));
+  EXPECT_FALSE(all.refused);
+}
+
+TEST(IDLDeserialize, SequenceCallbackInUnionsAndKeyedElements) {
+  using namespace RosMsgParser::test;
+  static const char* idl = R"(
+module M {
+  struct Data { sequence<long> values; double fixed[3]; };
+  union Choice switch (long) { case 0: long number; case 1: Data data; };
+  struct Keyed { @key long id; sequence<long> samples; };
+  struct Top {
+    Choice choice;
+    sequence<Keyed> keyed;
+    long tail;
+  };
+};
+)";
+  Parser parser("s", ROSType("M/Top"), idl, DDS_IDL);
+  NanoCDR_Serializer serializer;
+  const auto words = [&](std::initializer_list<uint32_t> values) {
+    for (const uint32_t value : values) {
+      serializer.serializeUInt32(value);
+    }
+  };
+  words({1, 2, 10, 11});  // choice: case 1, with 2 values
+  for (int i = 0; i < 3; i++) {
+    serializer.serialize(FLOAT64, Variant(0.5 * i));
+  }
+  words({2, 7, 1, 20, 8, 0});  // keyed: [7] has one sample, [8] has none
+  words({42});
+  const auto buffer = Bytes(serializer);
+
+  struct Asked {
+    std::string leaf;
+    uint32_t count;
+    size_t indices, keys;
+    bool operator==(const Asked&) const = default;
+  };
+  std::vector<Asked> asked;
+  std::string count_only;
+  WalkOptions options;
+  options.on_sequence = [&](const FieldLeaf& leaf, uint32_t count) {
+    asked.push_back({leaf.toStdString(), count, leaf.index_array.size(), leaf.key_suffixes.size()});
+    return leaf.node->value()->name() == count_only ? SequenceAction::COUNT_ONLY : SequenceAction::VISIT;
+  };
+  NanoCDR_Deserializer deserializer;
+  OneByOneDeserializer one_by_one;
+
+  // Not asked for M/Data::values. The elements of "keyed" have a key, and no index.
+  auto result = Walk(parser, buffer, deserializer, options);
+  const std::vector<Asked> all = {
+      {"s/keyed[]", 2, 0, 0}, {"s/keyed[id:7]/samples[]", 1, 0, 1}, {"s/keyed[id:8]/samples[]", 0, 0, 1}};
+  EXPECT_EQ(asked, all);
+  EXPECT_FALSE(result.refused);
+  EXPECT_EQ(result.bytes_left, 0u);
+  ASSERT_GE(result.events.size(), 2u);
+  EXPECT_EQ(result.events[result.events.size() - 2], "s/tail = INT32:42");
+  EXPECT_EQ(result, Walk(parser, buffer, one_by_one, options));
+
+  for (const char* name : {"samples", "keyed"}) {
+    count_only = name;
+    asked.clear();
+    result = Walk(parser, buffer, deserializer, options);
+    EXPECT_EQ(asked.size(), count_only == "keyed" ? 1u : 3u);
+    EXPECT_EQ(result.events[result.events.size() - 2], "s/tail = INT32:42");
+    EXPECT_EQ(result.bytes_left, 0u);
+    EXPECT_EQ(result, Walk(parser, buffer, one_by_one, options));
+  }
 }

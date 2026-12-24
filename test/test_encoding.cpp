@@ -4,6 +4,7 @@
 
 #include "json_support.hpp"
 #include "rosx_introspection/deserializer.hpp"
+#include "rosx_introspection/msgpack_message_writer.hpp"
 #include "rosx_introspection/msgpack_utils.hpp"
 #include "rosx_introspection/ros_message.hpp"
 #include "rosx_introspection/ros_parser.hpp"
@@ -439,6 +440,88 @@ TEST(NanoDeserializer, PaddingPastTheEndShouldThrow) {
       EXPECT_THROW((void)deserializer.deserialize(type), std::runtime_error) << toStr(type) << ", " << size << " bytes";
       EXPECT_LE(deserializer.bytesLeft(), size);
     }
+  }
+}
+
+TEST(NanoDecoder, TakeValues) {
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+  nanocdr::Decoder decoder(nanocdr::ConstBuffer(buffer.data(), buffer.size()));
+  uint8_t byte = 0;
+  decoder.decode(byte);
+  EXPECT_EQ(byte, 7);
+
+  const auto left = [&] { return decoder.currentBuffer().size(); };
+  EXPECT_NE(decoder.take(4, 0), nullptr);
+  EXPECT_EQ(left(), 11u);  // no values, no padding
+  EXPECT_EQ(decoder.take(4, 3), nullptr);
+  EXPECT_EQ(decoder.take(8, UINT32_MAX), nullptr);
+  EXPECT_EQ(left(), 11u);  // refused: it did not move
+
+  const uint8_t* values = decoder.take(4, 2);
+  ASSERT_NE(values, nullptr);
+  EXPECT_EQ(decoder.load<uint32_t>(values), 1u);
+  EXPECT_EQ(decoder.load<uint32_t>(values + 4), 2u);
+  EXPECT_EQ(left(), 0u);
+}
+
+TEST(Msgpack, RefusedMessageIsNotTheOneBefore) {
+  Parser parser("t", ROSType("p/T"), "int32 a\nint32 b\n");
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0};
+  std::vector<uint8_t> output;
+  for (const size_t size : {buffer.size(), buffer.size() - 1}) {
+    MsgpackMessageWriter writer(&output);
+    NanoCDR_Deserializer deserializer;
+    const Span<const uint8_t> message(buffer.data(), size);
+    if (size == buffer.size()) {
+      ASSERT_TRUE(parser.walkSchema(message, &deserializer, &writer));
+      EXPECT_EQ(output[0], 0x82);  // a map of 2 values
+    } else {
+      EXPECT_THROW(parser.walkSchema(message, &deserializer, &writer), std::runtime_error);
+      EXPECT_EQ(output[0], 0);
+    }
+  }
+}
+
+TEST(ParserFlatMessage, CustomDeserializerIsAskedForTheDeclaredTypes) {
+  struct Recorder : NanoCDR_Deserializer {
+    std::vector<BuiltinType> types;
+    Variant deserialize(BuiltinType type) override {
+      types.push_back(type);
+      return NanoCDR_Deserializer::deserialize(type);
+    }
+  };
+  Parser parser("t", ROSType("p/T"), "byte a\nuint8 b\nuint8 c\nbyte[2] d\nchar e\n");
+  const std::vector<uint8_t> buffer = {0, 1, 0, 0, 1, 2, 3, 4, 5, 6};
+  Recorder deserializer;
+  FlatMessage flat;
+  ASSERT_TRUE(parser.deserialize(Span<const uint8_t>(buffer), &flat, &deserializer));
+  EXPECT_EQ(deserializer.types, (std::vector<BuiltinType>{BYTE, UINT8, UINT8, BYTE, BYTE, CHAR}));
+}
+
+TEST(ParserFlatMessage, ReusedMessageChangesTypes) {
+  // The entries of a FlatMessage are overwritten: a string by a number, and the other way around
+  Parser text("t", ROSType("p/Text"), "string a\nstring b\n");
+  Parser number("n", ROSType("p/Number"), "int32 a\nint32 b\n");
+  FlatMessage flat;
+  NanoCDR_Deserializer deserializer;
+  for (int i = 0; i < 3; i++) {
+    NanoCDR_Serializer strings;
+    strings.serializeString(i == 1 ? "longer than before" : "one");
+    strings.serializeString("");
+    ASSERT_TRUE(text.deserialize(
+        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(strings.getBufferData()), strings.getBufferSize()), &flat,
+        &deserializer));
+    EXPECT_EQ(flat.value[0].second.extract<std::string>(), i == 1 ? "longer than before" : "one");
+    EXPECT_EQ(flat.value[1].second.extract<std::string>(), "");
+
+    NanoCDR_Serializer numbers;
+    numbers.serialize(INT32, Variant(int32_t(-5)));
+    numbers.serialize(INT32, Variant(int32_t(i)));
+    ASSERT_TRUE(number.deserialize(
+        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(numbers.getBufferData()), numbers.getBufferSize()), &flat,
+        &deserializer));
+    EXPECT_EQ(flat.value[0].second.convert<int32_t>(), -5);
+    EXPECT_EQ(flat.value[1].second.convert<int32_t>(), i);
   }
 }
 

@@ -61,6 +61,17 @@ The `MessageWriter` interface allows different output formats from the same dese
 
 Custom writers can be implemented by subclassing `MessageWriter`.
 
+A writer that needs only the length of some sequences (the points of a marker, for instance) can say so,
+and their elements are not decoded:
+
+```c++
+WalkOptions options;
+options.on_sequence = [&](const FieldLeaf& leaf, uint32_t count) {
+  return isWanted(leaf.node) ? SequenceAction::VISIT : SequenceAction::COUNT_ONLY;
+};
+parser.walkSchema(buffer, &deserializer, &writer, options);
+```
+
 ## Building and testing
 
 ```bash
@@ -88,6 +99,13 @@ The IDL benchmark measures CDR deserialization performance:
 
 ```bash
 ./build/idl_benchmark
+```
+
+The walk benchmark compares the shortcuts of `Parser::walkSchema()` with reading every value, on
+generated messages:
+
+```bash
+./build/walk_benchmark [rounds]
 ```
 
 ## Python binding

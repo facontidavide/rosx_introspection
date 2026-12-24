@@ -1,43 +1,55 @@
 #include "rosx_introspection/msgpack_message_writer.hpp"
 
+#include <algorithm>
+#include <cstring>
+
 #include "rosx_introspection/contrib/msgpack.hpp"
 
 namespace RosMsgParser {
 
 MsgpackMessageWriter::MsgpackMessageWriter(std::vector<uint8_t>* output) : _output(output) {
-  _output->clear();
+  // The size of the previous message is kept, so that its bytes are not set to zero before being overwritten.
   _output->reserve(64 * 1024);
-  _output->resize(5);  // only zero the 5-byte map header placeholder
-  _offset = 5;
+  _offset = 5;  // placeholder of the map header
   _count = 0;
+  ensureCapacity(0);
+  // If the walk throws, the header of the previous message must not make this one look valid
+  std::fill_n(_output->begin(), _offset, uint8_t(0));
 }
 
 void MsgpackMessageWriter::ensureCapacity(size_t additional) {
-  size_t required = _offset + additional;
-  if (_output->capacity() >= required) {
-    // Extend size without zeroing — we will overwrite these bytes
-    if (_output->size() < required) {
-      _output->resize(required);
-    }
+  const size_t required = _offset + additional;
+  if (required <= _output->size()) {
     return;
   }
-  size_t new_cap = _output->capacity();
-  while (new_cap < required) {
-    new_cap *= 2;
+  if (required > _output->capacity()) {
+    _output->reserve(std::max(required, 2 * _output->capacity()));
   }
-  _output->reserve(new_cap);
-  _output->resize(required);
+  // In steps: finish() cuts what is not used
+  _output->resize(std::min(_output->capacity(), required + 1024));
 }
 
-void MsgpackMessageWriter::writeKey(const FieldLeaf& leaf) {
-  leaf.toStr(_key_buf);
-  ensureCapacity(5 + _key_buf.size());
-  _offset += msgpack::pack_string(_output->data() + _offset, _key_buf);
+static uint32_t stringHeaderSize(size_t len) {
+  return len <= static_cast<size_t>(msgpack::Format::FIXSTR_MAX_LEN) ? 1 : len <= 0xff ? 2 : len <= 0xffff ? 3 : 5;
+}
+
+void MsgpackMessageWriter::writeKey(const FieldLeaf& leaf, size_t value_size) {
+  const size_t max_size = leaf.maxPathSize();
+  ensureCapacity(5 + max_size + value_size);
+  uint8_t* const data = _output->data() + _offset;
+  // The path is written in its place, after a header whose size depends on the size of the path
+  const uint32_t expected_header = stringHeaderSize(max_size);
+  const size_t size = leaf.writePath(reinterpret_cast<char*>(data + expected_header));
+  const uint32_t header = stringHeaderSize(size);
+  if (header != expected_header) {
+    std::memmove(data + header, data + expected_header, size);
+  }
+  msgpack::pack_string_header(data, size);
+  _offset += header + size;
 }
 
 void MsgpackMessageWriter::writeValue(const FieldLeaf& leaf, const Variant& value) {
-  writeKey(leaf);
-  ensureCapacity(9);
+  writeKey(leaf, 9);
   switch (value.getTypeID()) {
     case UINT64:
       _offset += msgpack::pack_uint(_output->data() + _offset, value.extract<uint64_t>());
@@ -59,16 +71,14 @@ void MsgpackMessageWriter::writeValue(const FieldLeaf& leaf, const Variant& valu
 }
 
 void MsgpackMessageWriter::writeString(const FieldLeaf& leaf, const std::string& value) {
-  writeKey(leaf);
-  ensureCapacity(5 + value.size());
+  writeKey(leaf, 5 + value.size());
   _offset += msgpack::pack_string(_output->data() + _offset, value);
   _count++;
 }
 
 void MsgpackMessageWriter::writeEnum(const FieldLeaf& leaf, int32_t int_value,
                                     const std::string& /*enum_name*/) {
-  writeKey(leaf);
-  ensureCapacity(9);
+  writeKey(leaf, 9);
   _offset += msgpack::pack_int(_output->data() + _offset, int_value);
   _count++;
 }

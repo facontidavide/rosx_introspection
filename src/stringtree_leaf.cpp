@@ -73,28 +73,29 @@ static size_t totalKeyBytes(const KeySuffixes& key_suffixes) {
   return n;
 }
 
-// FieldLeaf::toStr — uses precomputed path template + bracket offset table.
-void FieldLeaf::toStr(std::string& out) const {
+size_t FieldLeaf::maxPathSize() const {
+  // Each bracket adds "[]" plus its content (<= 5 digits for an index, or the key value bytes).
+  return node ? node->cachedPath().size() + node->bracketCount() * 7 + totalKeyBytes(key_suffixes) : 0;
+}
+
+// Uses precomputed path template + bracket offset table.
+size_t FieldLeaf::writePath(char* out) const {
   if (!node) {
-    out.clear();
-    return;
+    return 0;
   }
   const auto& tmpl = node->cachedPath();
-  const uint8_t num_brackets = node->bracketCount();
+  return fillBrackets(
+      out, tmpl.data(), tmpl.size(), node->bracketOffsets(), node->bracketCount(), node->bracketKeyMask(), index_array,
+      key_suffixes);
+}
 
-  if (num_brackets == 0) {
-    out = tmpl;
+void FieldLeaf::toStr(std::string& out) const {
+  if (node && node->bracketCount() == 0) {
+    out = node->cachedPath();
     return;
   }
-
-  // Upper bound: each bracket adds "[]" plus its content (<= 5 digits for an
-  // index, or the key value bytes).
-  size_t extra = num_brackets * 7 + totalKeyBytes(key_suffixes);
-  out.resize(tmpl.size() + extra);
-
-  size_t offset = fillBrackets(out.data(), tmpl.data(), tmpl.size(), node->bracketOffsets(), num_brackets,
-                               node->bracketKeyMask(), index_array, key_suffixes);
-  out.resize(offset);
+  out.resize(maxPathSize());
+  out.resize(writePath(out.data()));
 }
 
 // FieldsVector — kept for backward compatibility

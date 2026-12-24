@@ -127,6 +127,8 @@ class NanoCDR_Deserializer : public Deserializer {
   }
 
  protected:
+  friend class Parser;  // reads from the decoder without virtual calls
+
   std::optional<nanocdr::Decoder> _cdr_decoder;
 };
 

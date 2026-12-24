@@ -255,6 +255,36 @@ public:
     buffer_.trim_front(offset);
   }
 
+  /// Move past the padding and past `count` consecutive values of `width` bytes, at once.
+  /// Return the first value, to be read with load(). If they do not fit in the buffer (or in the optional
+  /// member they are part of), return nullptr and do not move. No values take no padding.
+  const uint8_t* take(size_t width, uint32_t count)
+  {
+    if (count == 0)
+    {
+      return buffer_.data();
+    }
+    const size_t align = (width > 1) ? alignment(width) : 0;
+    const size_t left = buffer_.size();
+    const uint64_t bytes = static_cast<uint64_t>(width) * count;
+    if (align > left || bytes > left - align)
+    {
+      return nullptr;
+    }
+    const uint8_t* first = buffer_.data() + align;
+    const auto size = static_cast<size_t>(bytes);
+    if (!member_scopes_.empty() && first + size > member_scopes_.back().end)
+    {
+      return nullptr;
+    }
+    buffer_ = ConstBuffer(first + size, left - align - size);
+    return first;
+  }
+
+  /// Read a value, that take() returned, with the endianness of this message.
+  template <typename T>
+  T load(const uint8_t* data) const;
+
   /// Get a view to the current buffer (bytes left to decode)
   ConstBuffer currentBuffer() const
   {
@@ -283,7 +313,8 @@ private:
 
     data_size = (data_size == 8) ? align64_ : data_size;
     const auto* origin = member_scopes_.empty() ? origin_ : member_scopes_.back().origin;
-    return (data_size - ((buffer_.data() - origin) % data_size)) & (data_size - 1);
+    // data_size is a power of 2: this is the distance to the next multiple of it
+    return static_cast<size_t>(origin - buffer_.data()) & (data_size - 1);
   }
   size_t align64_ = 8;
 };
@@ -517,11 +548,7 @@ inline void Decoder::decode(std::string& out)
     str_len--;
   }
 
-  out.resize(str_len);
-  if (str_len > 0)
-  {
-    memcpy(out.data(), str_ptr, str_len);
-  }
+  out.assign(reinterpret_cast<const char*>(str_ptr), str_len);
 }
 
 template <typename T>
@@ -541,17 +568,17 @@ inline void Decoder::decode(T& out)
   }
   else if constexpr (is_arithmetic<T>())
   {
-    const size_t align = alignment(sizeof(T));
-    if (align > 0)
+    size_t align = 0;
+    if constexpr (sizeof(T) > 1)
     {
-      buffer_.trim_front(align);
+      align = alignment(sizeof(T));
     }
-
-    if (buffer_.size() < sizeof(T))
+    if (buffer_.size() < align + sizeof(T))
     {
       throw std::runtime_error("Decode: not enough data to decode");
     }
-    memcpy(&out, buffer_.data(), sizeof(T));
+    memcpy(&out, buffer_.data() + align, sizeof(T));
+    buffer_ = ConstBuffer(buffer_.data() + align + sizeof(T), buffer_.size() - align - sizeof(T));
 
     if constexpr (sizeof(T) >= 2)
     {
@@ -560,13 +587,35 @@ inline void Decoder::decode(T& out)
         swapEndianness(out);
       }
     }
-    buffer_.trim_front(sizeof(T));
     return;
   }
   if constexpr (is_type_defined_v<T>())
   {
     auto op = [this](auto& obj) { decode(obj); };
     TypeDefinition<T>().operator()(out, op);
+  }
+}
+
+template <typename T>
+inline T Decoder::load(const uint8_t* data) const
+{
+  static_assert(is_arithmetic<T>(), "load: T must be an arithmetic type");
+  if constexpr (std::is_same_v<T, bool>)
+  {
+    return *data != 0;
+  }
+  else
+  {
+    T out;
+    memcpy(&out, data, sizeof(T));
+    if constexpr (sizeof(T) >= 2)
+    {
+      if (header_.endianness != getCurrentEndianness())
+      {
+        swapEndianness(out);
+      }
+    }
+    return out;
   }
 }
 

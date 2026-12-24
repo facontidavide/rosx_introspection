@@ -1,5 +1,7 @@
 #include "rosx_introspection/flat_message_writer.hpp"
 
+#include <algorithm>
+
 #include "rosx_introspection/ros_parser.hpp"
 
 namespace RosMsgParser {
@@ -12,36 +14,38 @@ inline void ExpandVectorIfNecessary(Container& container, size_t new_size) {
     container.resize(increased_size);
   }
 }
-}  // namespace
-
-struct FlatMessageWriter::Impl {
-  FlatMessage* flat;
-  Parser::BlobPolicy blob_policy;
-  size_t value_index = 0;
-  size_t blob_index = 0;
-  size_t blob_storage_index = 0;
-};
-
-FlatMessageWriter::FlatMessageWriter(FlatMessage* flat, int blob_policy)
-    : _impl(std::make_unique<Impl>()) {
-  _impl->flat = flat;
-  _impl->blob_policy = static_cast<Parser::BlobPolicy>(blob_policy);
+/// `dst` is the entry of the previous message at the same position: nearly always of the same shape.
+template <typename Vector>
+inline void copyVector(Vector& dst, const Vector& src) {
+  if (dst.size() == src.size()) {
+    std::copy(src.begin(), src.end(), dst.begin());
+  } else {
+    dst = src;
+  }
 }
 
-FlatMessageWriter::~FlatMessageWriter() = default;
+inline void copyLeaf(FieldLeaf& dst, const FieldLeaf& src) {
+  dst.node = src.node;
+  copyVector(dst.index_array, src.index_array);
+  copyVector(dst.key_suffixes, src.key_suffixes);
+}
+}  // namespace
+
+FlatMessageWriter::FlatMessageWriter(FlatMessage* flat, int blob_policy)
+    : _flat(flat), _copy_blobs(blob_policy == Parser::STORE_BLOB_AS_COPY) {}
 
 void FlatMessageWriter::writeValue(const FieldLeaf& leaf, const Variant& value) {
-  ExpandVectorIfNecessary(_impl->flat->value, _impl->value_index);
-  _impl->flat->value[_impl->value_index].first = leaf;
-  _impl->flat->value[_impl->value_index].second = value;
-  _impl->value_index++;
+  ExpandVectorIfNecessary(_flat->value, _value_index);
+  auto& entry = _flat->value[_value_index++];
+  copyLeaf(entry.first, leaf);
+  entry.second = value;
 }
 
 void FlatMessageWriter::writeString(const FieldLeaf& leaf, const std::string& str) {
-  ExpandVectorIfNecessary(_impl->flat->value, _impl->value_index);
-  _impl->flat->value[_impl->value_index].first = leaf;
-  _impl->flat->value[_impl->value_index].second = str;
-  _impl->value_index++;
+  ExpandVectorIfNecessary(_flat->value, _value_index);
+  auto& entry = _flat->value[_value_index++];
+  copyLeaf(entry.first, leaf);
+  entry.second.assign(str.data(), str.size());
 }
 
 void FlatMessageWriter::writeEnum(const FieldLeaf& leaf, int32_t value, const std::string& /*name*/) {
@@ -49,25 +53,24 @@ void FlatMessageWriter::writeEnum(const FieldLeaf& leaf, int32_t value, const st
 }
 
 void FlatMessageWriter::writeBlob(const FieldLeaf& leaf, Span<const uint8_t> data) {
-  ExpandVectorIfNecessary(_impl->flat->blob, _impl->blob_index);
-  _impl->flat->blob[_impl->blob_index].first = leaf;
+  ExpandVectorIfNecessary(_flat->blob, _blob_index);
+  auto& entry = _flat->blob[_blob_index++];
+  copyLeaf(entry.first, leaf);
 
-  if (_impl->blob_policy == Parser::STORE_BLOB_AS_COPY) {
-    ExpandVectorIfNecessary(_impl->flat->blob_storage, _impl->blob_storage_index);
-    auto& storage = _impl->flat->blob_storage[_impl->blob_storage_index];
+  if (_copy_blobs) {
+    ExpandVectorIfNecessary(_flat->blob_storage, _blob_storage_index);
+    auto& storage = _flat->blob_storage[_blob_storage_index++];
     storage.assign(data.data(), data.data() + data.size());
-    _impl->flat->blob[_impl->blob_index].second = Span<const uint8_t>(storage.data(), storage.size());
-    _impl->blob_storage_index++;
+    entry.second = Span<const uint8_t>(storage.data(), storage.size());
   } else {
-    _impl->flat->blob[_impl->blob_index].second = data;
+    entry.second = data;
   }
-  _impl->blob_index++;
 }
 
 void FlatMessageWriter::finish() {
-  _impl->flat->value.resize(_impl->value_index);
-  _impl->flat->blob.resize(_impl->blob_index);
-  _impl->flat->blob_storage.resize(_impl->blob_storage_index);
+  _flat->value.resize(_value_index);
+  _flat->blob.resize(_blob_index);
+  _flat->blob_storage.resize(_blob_storage_index);
 }
 
 }  // namespace RosMsgParser
