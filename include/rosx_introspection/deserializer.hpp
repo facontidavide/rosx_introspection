@@ -87,7 +87,11 @@ class ROS_Deserializer : public Deserializer {
     if (sizeof(T) > _bytes_left) {
       throw std::runtime_error("Buffer overrun in Deserializer");
     }
-    out = (*(reinterpret_cast<const T*>(_ptr)));
+    if constexpr (std::is_same_v<T, bool>) {
+      out = (*_ptr != 0);  // a byte other than 0 or 1 is not a valid bool representation
+    } else {
+      out = (*(reinterpret_cast<const T*>(_ptr)));
+    }
     _bytes_left -= sizeof(T);
     _ptr += sizeof(T);
     return out;
