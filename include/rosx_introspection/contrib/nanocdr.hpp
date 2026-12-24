@@ -80,6 +80,10 @@ public:
 
   void trim_front(size_t n)
   {
+    if (n > size_)
+    {
+      throw std::runtime_error("Span: trim_front past the end");
+    }
     data_ += n;
     size_ -= n;
   }
@@ -527,7 +531,15 @@ inline void Decoder::decode(T& out)
                                                               "arithmetic type or a "
                                                               "defined type");
 
-  if constexpr (is_arithmetic<T>())
+  if constexpr (std::is_same_v<T, bool>)
+  {
+    // a byte other than 0 or 1 is not a valid bool representation
+    uint8_t byte = 0;
+    decode(byte);
+    out = (byte != 0);
+    return;
+  }
+  else if constexpr (is_arithmetic<T>())
   {
     const size_t align = alignment(sizeof(T));
     if (align > 0)
