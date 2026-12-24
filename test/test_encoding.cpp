@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <functional>
+
 #include "json_support.hpp"
 #include "rosx_introspection/deserializer.hpp"
 #include "rosx_introspection/msgpack_utils.hpp"
@@ -345,6 +347,81 @@ TEST(ROSDeserializer, UnsupportedTypeShouldThrow) {
   deserializer.init(Span<const uint8_t>(buffer.data(), buffer.size()));
 
   EXPECT_THROW(deserializer.deserialize(OTHER), std::runtime_error);
+}
+
+// String values are read into one buffer reused by every walk. Each message must
+// still yield exactly its own strings: long after short, short after long, empty,
+// and several per message.
+TEST(ParserFlatMessage, StringsAreExactAcrossMessages) {
+  Parser parser("topic", ROSType("my_pkg/Test"), "string a\nuint32 n\nstring b\nstring[] c\n");
+  const std::vector<std::vector<std::string>> messages = {
+      {"short", "a string well beyond the small string buffer", "x", ""},
+      {"", "tiny", "another string long enough to live on the heap", "y"},
+      {"a third string, long enough to need the heap again", "", "", ""},
+  };
+  FlatMessage flat;
+  NanoCDR_Deserializer deserializer;
+  for (const auto& m : messages) {
+    NanoCDR_Serializer serializer;
+    serializer.reset();
+    serializer.serializeString(m[0]);
+    serializer.serialize(UINT32, Variant(uint32_t(7)));
+    serializer.serializeString(m[1]);
+    serializer.serializeUInt32(2);
+    serializer.serializeString(m[2]);
+    serializer.serializeString(m[3]);
+    ASSERT_TRUE(parser.deserialize(
+        Span<const uint8_t>(reinterpret_cast<const uint8_t*>(serializer.getBufferData()), serializer.getBufferSize()),
+        &flat, &deserializer));
+    ASSERT_EQ(flat.value.size(), 5u);
+    EXPECT_EQ(flat.value[0].second.extract<std::string>(), m[0]);
+    EXPECT_EQ(flat.value[1].second.convert<uint32_t>(), 7u);
+    EXPECT_EQ(flat.value[2].second.extract<std::string>(), m[1]);
+    EXPECT_EQ(flat.value[3].second.extract<std::string>(), m[2]);
+    EXPECT_EQ(flat.value[4].second.extract<std::string>(), m[3]);
+  }
+}
+
+// A writer may walk another message while it holds the string it was given.
+TEST(ParserFlatMessage, NestedWalkKeepsTheOuterString) {
+  struct NestingWriter : MessageWriter {
+    std::function<void()> nested;
+    std::vector<std::string> strings;
+    void writeValue(const FieldLeaf&, const Variant&) override {}
+    void writeEnum(const FieldLeaf&, int32_t, const std::string&) override {}
+    void writeString(const FieldLeaf&, const std::string& value) override {
+      if (nested) {
+        nested();
+      }
+      strings.push_back(value);
+    }
+  };
+  const auto message = [](const std::string& a, const std::string& b) {
+    NanoCDR_Serializer serializer;
+    serializer.serializeString(a);
+    serializer.serializeString(b);
+    const auto* data = reinterpret_cast<const uint8_t*>(serializer.getBufferData());
+    return std::vector<uint8_t>(data, data + serializer.getBufferSize());
+  };
+  Parser parser("topic", ROSType("my_pkg/Test"), "string a\nstring b\n");
+  const std::string long_a(100, 'a');
+  const std::string long_b(200, 'b');
+  const auto outer = message(long_a, "short");
+  const auto inner = message(long_b, std::string(5000, 'c'));
+
+  NestingWriter outer_writer, inner_writer;
+  outer_writer.nested = [&]() {
+    NanoCDR_Deserializer deserializer;
+    parser.walkSchema(Span<const uint8_t>(inner.data(), inner.size()), &deserializer, &inner_writer);
+  };
+  NanoCDR_Deserializer deserializer;
+  for (int i = 0; i < 2; i++) {  // the second time the buffers are warm
+    outer_writer.strings.clear();
+    ASSERT_TRUE(parser.walkSchema(Span<const uint8_t>(outer.data(), outer.size()), &deserializer, &outer_writer));
+    EXPECT_EQ(outer_writer.strings, (std::vector<std::string>{long_a, "short"}));
+  }
+  ASSERT_EQ(inner_writer.strings.size(), 8u);  // 2 strings, 2 calls of writeString(), 2 rounds
+  EXPECT_EQ(inner_writer.strings[2], long_b);
 }
 
 // The padding before an aligned value must be inside the buffer too: stepping over it unchecked
