@@ -632,3 +632,28 @@ TEST(NanoDecoder, OptionalPresenceFromAnyByte) {
     EXPECT_EQ(decoder.hasMember(), expected);
   }
 }
+
+TEST(NanoSerializer, StringsAreNullTerminated) {
+  NanoCDR_Serializer serializer;
+  serializer.serializeString("abc");
+
+  const auto* data = reinterpret_cast<const uint8_t*>(serializer.getBufferData());
+  const size_t size = serializer.getBufferSize();
+  // 4-byte encapsulation header, 4-byte length that counts the terminator, "abc\0".
+  ASSERT_EQ(size, 12u);
+  ASSERT_EQ(data[4], 4u);
+  ASSERT_EQ(data[5], 0u);
+  ASSERT_EQ(data[6], 0u);
+  ASSERT_EQ(data[7], 0u);
+  EXPECT_EQ(data[8], 'a');
+  EXPECT_EQ(data[9], 'b');
+  EXPECT_EQ(data[10], 'c');
+  EXPECT_EQ(data[11], '\0');
+
+  NanoCDR_Deserializer deserializer;
+  deserializer.init(Span<const uint8_t>(data, size));
+  std::string value;
+  deserializer.deserializeString(value);
+  EXPECT_EQ(value, "abc");
+  EXPECT_EQ(deserializer.bytesLeft(), 0u);
+}

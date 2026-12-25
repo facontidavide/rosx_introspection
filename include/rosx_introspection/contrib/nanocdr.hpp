@@ -675,11 +675,13 @@ inline void Encoder::encode(const T& in)
 
 inline void Encoder::encode(const std::string& in)
 {
-  const uint32_t str_len = in.size();
+  // A CDR string counts its null terminator in the length and writes it out.
+  const uint32_t str_len = in.size() + 1;
   encode(str_len);
   const auto prev_size = storage_->size();
   storage_->resize(prev_size + str_len);
-  memcpy(storage_->data() + prev_size, in.data(), str_len);
+  memcpy(storage_->data() + prev_size, in.data(), in.size());
+  storage_->data()[prev_size + in.size()] = '\0';
 }
 
 template <typename T, typename Allocator>
